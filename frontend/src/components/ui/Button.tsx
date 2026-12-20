@@ -1,7 +1,7 @@
 import React from "react";
 import { Loader2 } from "lucide-react";
 
-type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "subtle";
+type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "danger-solid" | "subtle" | "plain";
 type ButtonSize = "xs" | "sm" | "md";
 
 interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -11,28 +11,25 @@ interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   icon?: React.ReactNode;
 }
 
-const VARIANT_STYLES: Record<ButtonVariant, string> = {
-  primary:
-    "bg-[#3B82F6] text-white border border-transparent hover:bg-[#2563EB] active:bg-[#1D4ED8] shadow-[0_1px_0_rgba(255,255,255,0.12)_inset]",
-  secondary:
-    "bg-elevated text-ink-primary border border-[var(--border-default)] hover:bg-subtle hover:border-[var(--border-strong)] active:bg-surface",
-  subtle:
-    "bg-surface text-ink-secondary border border-[var(--border-subtle)] hover:text-ink-primary hover:bg-elevated hover:border-[var(--border-default)]",
-  ghost:
-    "bg-transparent text-ink-secondary border border-transparent hover:text-ink-primary hover:bg-elevated",
-  danger:
-    "bg-[rgba(239,68,68,0.12)] text-[#FCA5A5] border border-[rgba(239,68,68,0.34)] hover:bg-[#DC2626] hover:text-white hover:border-[#DC2626]",
+const VARIANT_CLASSES: Record<ButtonVariant, string> = {
+  primary: "cg-btn main",
+  secondary: "cg-btn",
+  subtle: "cg-btn",
+  ghost: "cg-btn plain",
+  plain: "cg-btn plain",
+  danger: "cg-btn red",
+  "danger-solid": "cg-btn red-solid",
 };
 
-const SIZE_STYLES: Record<ButtonSize, string> = {
-  xs: "h-7 px-2.5 text-xs gap-1.5 rounded-[6px]",
-  sm: "h-8 px-3 text-xs gap-1.5 rounded-[7px]",
-  md: "h-9 px-4 text-[13px] gap-2 rounded-[8px]",
+const SIZE_CLASSES: Record<ButtonSize, string> = {
+  xs: "sm !h-8 !px-2.5 !text-[13px]",
+  sm: "sm",
+  md: "",
 };
 
 export const Button: React.FC<ButtonProps> = ({
   variant = "secondary",
-  size = "sm",
+  size = "md",
   loading = false,
   icon,
   disabled,
@@ -45,13 +42,13 @@ export const Button: React.FC<ButtonProps> = ({
     <button
       type={type}
       disabled={disabled || loading}
-      className={`inline-flex shrink-0 cursor-pointer items-center justify-center whitespace-nowrap font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-45 ${VARIANT_STYLES[variant]} ${SIZE_STYLES[size]} ${className}`.trim()}
+      className={`${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`.trim()}
       {...rest}
     >
       {loading ? (
-        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+        <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
       ) : icon ? (
-        <span className="shrink-0" aria-hidden="true">
+        <span className="inline-flex shrink-0 items-center" aria-hidden="true">
           {icon}
         </span>
       ) : null}

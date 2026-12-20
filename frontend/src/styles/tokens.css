@@ -1,81 +1,107 @@
-/* ComputeGrid AI — Enterprise Dark Design System Tokens
- * Derived from UI UX Pro Max (--rtl=full, Minimalism & Swiss Style + Dark Mode OLED, Density 8)
- * and Impeccable Operate Mode (Linear / Vercel Dashboard / Grafana / Datadog craft floor).
- */
+/* ComputeGrid AI — Visual Design Tokens (Aligned to ComputeGrid-Reference.html) */
 
 :root {
+  color-scheme: light;
+
+  /* Surfaces & Neutrals (Light Palette Default) */
+  --bg: #f6f8fb;
+  --paper: #ffffff;
+  --wash: #f7f9fc;
+  --tint: #edf3ff;
+  --ink: #152139;
+  --muted: #52627a;
+  --soft: #64738a;
+
+  /* Hairlines & Controls */
+  --line: #dfe5ee;
+  --rule: #e9edf3;
+  --control: #ccd5e2;
+
+  /* Primary Cobalt Accent */
+  --accent: #2359da;
+  --blue: #295ff0;
+  --accent-ink: #ffffff;
+
+  /* Semantic Status Colors */
+  --good: #087353;
+  --ok: #12a47a;
+  --busy: #d99623;
+  --idle: #c4cedd;
+  --warn: #975400;
+  --bad: #b6273e;
+  --badline: #edcbd0;
+
+  /* Chart & Track Tokens */
+  --graph: #255ff3;
+  --base: #8493aa;
+  --graph-fill: #eaf1ff;
+  --track: #e9eff6;
+  --shade: 0 2px 5px rgba(20, 46, 83, 0.02);
+
+  /* Layout Rhythm & Typography */
+  --round: 14px;
+  --limit: 1320px;
+  --pad: 26px;
+  --g: 22px;
+  --font: "Heebo", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+
+  /* Backwards-compatible token aliases for Stage 2 screens */
+  --bg-canvas: var(--bg);
+  --bg-sidebar: var(--paper);
+  --bg-surface: var(--paper);
+  --bg-surface-elevated: var(--wash);
+  --bg-surface-subtle: var(--wash);
+  --border-subtle: var(--rule);
+  --border-default: var(--line);
+  --border-strong: var(--control);
+  --text-primary: var(--ink);
+  --text-secondary: var(--muted);
+  --text-muted: var(--soft);
+  --text-faint: var(--soft);
+  --accent-primary: var(--blue);
+  --focus-ring: var(--accent);
+  --shadow-popover: 0 12px 32px rgba(8, 23, 46, 0.14);
+  --shadow-dialog: 0 28px 96px rgba(6, 20, 49, 0.16);
+  --radius-lg: var(--round);
+  --header-height: 70px;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html[data-tone="dark"] {
   color-scheme: dark;
 
-  /* Surface Elevation Ladder (Zero decorative gradients) */
-  --bg-canvas: #09090B;
-  --bg-sidebar: #0C0D10;
-  --bg-surface: #111216;
-  --bg-surface-elevated: #17191F;
-  --bg-surface-subtle: #1D2028;
-  --bg-surface-hover: #1B1E26;
+  --bg: #12161d;
+  --paper: #1b2029;
+  --wash: #202630;
+  --tint: #243656;
+  --ink: #f1f5fc;
+  --muted: #c0cad9;
+  --soft: #a4b1c4;
 
-  /* Hairline Borders */
-  --border-subtle: rgba(255, 255, 255, 0.068);
-  --border-default: rgba(255, 255, 255, 0.11);
-  --border-strong: rgba(255, 255, 255, 0.18);
+  --line: #343d4b;
+  --rule: #2e3744;
+  --control: #465262;
 
-  /* High-Contrast Typography Ink (>= 4.5:1 AA on #09090B & #111216) */
-  --text-primary: #F4F5F7;
-  --text-secondary: #A6ACB8;
-  --text-muted: #7C8396;
-  --text-faint: #585E6E;
+  --accent: #90b4ff;
+  --blue: #3465df;
+  --accent-ink: #ffffff;
 
-  /* Purposeful Primary Action & Focus Accent */
-  --accent-primary: #3B82F6;
-  --accent-primary-hover: #2563EB;
-  --accent-primary-subtle: rgba(59, 130, 246, 0.12);
-  --accent-primary-border: rgba(59, 130, 246, 0.34);
+  --good: #76dfb9;
+  --ok: #3ec59a;
+  --busy: #eab055;
+  --idle: #65748b;
+  --warn: #ffd083;
+  --bad: #ff9eab;
+  --badline: #73424e;
 
-  /* Mandatory Specification Node Status Palette */
-  --status-processing: #3B82F6;
-  --status-processing-bg: rgba(59, 130, 246, 0.11);
-  --status-processing-border: rgba(59, 130, 246, 0.32);
+  --graph: #7aa4ff;
+  --base: #9daabd;
+  --graph-fill: #203150;
+  --track: #384354;
+  --shade: none;
 
-  --status-available: #10B981;
-  --status-available-bg: rgba(16, 185, 129, 0.11);
-  --status-available-border: rgba(16, 185, 129, 0.32);
-
-  --status-user: #F59E0B;
-  --status-user-bg: rgba(245, 158, 11, 0.11);
-  --status-user-border: rgba(245, 158, 11, 0.34);
-
-  --status-sleep: #64748B;
-  --status-sleep-bg: rgba(100, 116, 139, 0.14);
-  --status-sleep-border: rgba(100, 116, 139, 0.34);
-
-  --status-offline: #EF4444;
-  --status-offline-bg: rgba(239, 68, 68, 0.12);
-  --status-offline-border: rgba(239, 68, 68, 0.36);
-
-  /* Density 8 Spacing Scale */
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-5: 20px;
-  --space-6: 24px;
-  --space-8: 32px;
-
-  /* Radii & Subtle Elevation */
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 10px;
-  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
-  --shadow-dialog: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.08);
-
-  /* Motion */
-  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-fast: 150ms;
-  --dur-normal: 200ms;
-
-  /* Focus Ring & Header Offset */
-  --focus-ring: #60A5FA;
-  --header-height: 52px;
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-dialog: 0 28px 96px rgba(0, 0, 0, 0.55);
 }
 
 @media (prefers-reduced-motion: reduce) {

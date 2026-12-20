@@ -1,46 +1,84 @@
 import React from "react";
 
 export const SkeletonBar: React.FC<{ className?: string }> = ({ className = "" }) => (
-  <div className={`animate-pulse rounded bg-subtle ${className}`} aria-hidden="true" />
+  <div
+    className={`animate-pulse rounded-[6px] bg-[var(--track)] ${className}`}
+    aria-hidden="true"
+  />
 );
 
 export const DashboardSkeleton: React.FC = () => (
-  <div className="space-y-5" aria-label="טוען נתוני מערכת">
-    {/* Metric Strip Skeleton */}
-    <div className="panel grid grid-cols-1 divide-y divide-[var(--border-subtle)] sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x lg:divide-x-reverse">
-      {[0, 1, 2, 3].map((i) => (
-        <div key={i} className="space-y-3 p-4">
-          <SkeletonBar className="h-3 w-28" />
-          <SkeletonBar className="h-7 w-24" />
-          <SkeletonBar className="h-3 w-40" />
+  <div aria-label="טוען נתוני אשכול" className="pb-10">
+    {/* Page Heading Skeleton */}
+    <div className="cg-title-row">
+      <div className="space-y-2.5">
+        <SkeletonBar className="h-9 w-52" />
+        <SkeletonBar className="h-4 w-44" />
+      </div>
+      <SkeletonBar className="h-10 w-36 rounded-[8px]" />
+    </div>
+
+    {/* Top Asymmetric Split Skeleton */}
+    <div className="cg-split">
+      <div className="cg-panel cg-figure-panel min-h-[348px] justify-between">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <SkeletonBar className="h-5 w-32" />
+            <SkeletonBar className="h-4 w-44" />
+          </div>
+          <SkeletonBar className="h-11 w-40" />
         </div>
-      ))}
+        <SkeletonBar className="mt-6 h-[196px] w-full rounded-[10px]" />
+      </div>
+
+      <div className="cg-panel cg-capacity min-h-[348px] justify-between">
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <SkeletonBar className="h-5 w-28" />
+            <SkeletonBar className="h-4 w-24" />
+          </div>
+          <SkeletonBar className="h-10 w-32" />
+          <div className="grid grid-cols-10 gap-[5px]">
+            {Array.from({ length: 10 }).map((_, i) => (
+              <SkeletonBar key={i} className="h-[13px] w-full rounded-[3px]" />
+            ))}
+          </div>
+          <div className="space-y-3 pt-2">
+            <SkeletonBar className="h-5 w-full" />
+            <SkeletonBar className="h-5 w-full" />
+            <SkeletonBar className="h-5 w-full" />
+          </div>
+        </div>
+        <div className="flex justify-between border-t border-[var(--rule)] pt-4">
+          <SkeletonBar className="h-5 w-28" />
+          <SkeletonBar className="h-5 w-24" />
+        </div>
+      </div>
     </div>
 
-    {/* Goal Composer Skeleton */}
-    <div className="panel space-y-3 p-5">
-      <div className="flex justify-between">
-        <SkeletonBar className="h-4 w-48" />
-        <SkeletonBar className="h-7 w-36" />
+    {/* Bottom Asymmetric Split Skeleton */}
+    <div className="cg-split cg-gap-top">
+      <div className="cg-panel overflow-hidden">
+        <div className="cg-panel-head">
+          <SkeletonBar className="h-5 w-32" />
+          <SkeletonBar className="h-4 w-24" />
+        </div>
+        <div className="space-y-2 border-t border-[var(--rule)] p-5">
+          {[0, 1, 2, 3].map((i) => (
+            <SkeletonBar key={i} className="h-10 w-full" />
+          ))}
+        </div>
       </div>
-      <SkeletonBar className="h-16 w-full" />
-      <div className="flex justify-between">
-        <SkeletonBar className="h-7 w-40" />
-        <SkeletonBar className="h-9 w-36" />
-      </div>
-    </div>
-
-    {/* Split Panel Skeleton */}
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      <div className="panel grid grid-cols-2 gap-2.5 p-4 sm:grid-cols-5 lg:col-span-7">
-        {Array.from({ length: 10 }).map((_, i) => (
-          <SkeletonBar key={i} className="h-20 w-full rounded-[8px]" />
-        ))}
-      </div>
-      <div className="panel space-y-2.5 p-4 lg:col-span-5">
-        {Array.from({ length: 4 }).map((_, i) => (
-          <SkeletonBar key={i} className="h-14 w-full rounded-[8px]" />
-        ))}
+      <div className="cg-panel">
+        <div className="cg-panel-head">
+          <SkeletonBar className="h-5 w-32" />
+          <SkeletonBar className="h-4 w-24" />
+        </div>
+        <div className="space-y-4 px-[26px] pb-5">
+          {[0, 1, 2].map((i) => (
+            <SkeletonBar key={i} className="h-14 w-full" />
+          ))}
+        </div>
       </div>
     </div>
   </div>

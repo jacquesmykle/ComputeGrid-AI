@@ -4,7 +4,7 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['"Heebo"', "system-ui", "-apple-system", "sans-serif"],
+        sans: ['"Heebo"', '"Segoe UI"', "system-ui", "-apple-system", "Arial", "sans-serif"],
         mono: [
           "ui-monospace",
           "SFMono-Regular",
@@ -16,24 +16,27 @@ export default {
         ],
       },
       colors: {
-        canvas: "var(--bg-canvas)",
-        sidebar: "var(--bg-sidebar)",
-        surface: "var(--bg-surface)",
-        elevated: "var(--bg-surface-elevated)",
-        subtle: "var(--bg-surface-subtle)",
+        canvas: "var(--bg)",
+        sidebar: "var(--paper)",
+        surface: "var(--paper)",
+        elevated: "var(--wash)",
+        subtle: "var(--wash)",
+        tint: "var(--tint)",
+        accent: "var(--accent)",
         ink: {
-          primary: "var(--text-primary)",
-          secondary: "var(--text-secondary)",
-          muted: "var(--text-muted)",
-          faint: "var(--text-faint)",
+          primary: "var(--ink)",
+          secondary: "var(--muted)",
+          muted: "var(--soft)",
+          faint: "var(--soft)",
         },
       },
       borderColor: {
-        subtle: "var(--border-subtle)",
-        DEFAULT: "var(--border-default)",
-        strong: "var(--border-strong)",
+        subtle: "var(--rule)",
+        DEFAULT: "var(--line)",
+        strong: "var(--control)",
       },
       boxShadow: {
+        panel: "var(--shade)",
         popover: "var(--shadow-popover)",
         dialog: "var(--shadow-dialog)",
       },

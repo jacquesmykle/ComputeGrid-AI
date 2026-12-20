@@ -3,17 +3,25 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Legend,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
-import { Award, BarChart3, Clock, FileCheck2, ListChecks, PlayCircle } from "lucide-react";
-import { formatTimeLtr, type BenchmarkResponse, type JobInfo } from "../types";
-import { Badge } from "./ui/Badge";
+import {
+  ChartNoAxesColumn,
+  CheckCircle2,
+  Clock,
+  FileText,
+  Info,
+  Loader2,
+  Plus,
+  XCircle,
+} from "lucide-react";
+import type { BenchmarkResponse, JobInfo } from "../types";
+import { formatTimeLtr } from "../types";
+import { renderMixedHebrew } from "../utils/hebrewFormat";
 import { Button } from "./ui/Button";
-import { EmptyState } from "./ui/EmptyState";
 import { Ltr } from "./ui/Ltr";
 
 interface JobsPanelProps {
@@ -22,47 +30,75 @@ interface JobsPanelProps {
   onUpdatePriority: (jobId: string, priority: JobInfo["priority"]) => Promise<any>;
   onRunBenchmark: (docCount?: number, deadlineSec?: number) => Promise<any>;
   onOpenReport: (jobId?: string) => Promise<any>;
-  onNavigateToOverview: () => void;
+  onOpenNewJob: () => void;
+  onSelectJob: (job: JobInfo) => void;
+  topologyDisclosureHe?: string;
 }
 
-const JOB_STATUS_META: Record<
-  JobInfo["status"],
-  { label: string; tone: "neutral" | "info" | "success" | "danger"; dot: string }
-> = {
-  queued: { label: "בתור", tone: "neutral", dot: "#64748B" },
-  running: { label: "רץ כעת", tone: "info", dot: "#3B82F6" },
-  completed: { label: "הושלם", tone: "success", dot: "#10B981" },
-  cancelled: { label: "בוטל", tone: "danger", dot: "#EF4444" },
-  failed: { label: "נכשל", tone: "danger", dot: "#EF4444" },
-};
+const PRIORITY_OPTIONS: Array<{ value: JobInfo["priority"]; label: string }> = [
+  { value: "low", label: "נמוכה" },
+  { value: "normal", label: "רגילה" },
+  { value: "high", label: "גבוהה" },
+  { value: "critical", label: "קריטית" },
+];
 
-const BenchmarkTooltip: React.FC<any> = ({ active, payload, label }) => {
-  if (!active || !payload || payload.length === 0) return null;
+function JobStatusText({ status }: { status: JobInfo["status"] }) {
+  if (status === "completed") {
+    return (
+      <span className="cg-status text-[var(--good)]">
+        <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+        הושלמה
+      </span>
+    );
+  }
+  if (status === "running") {
+    return (
+      <span className="cg-status text-[var(--accent)]">
+        <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+        בעיבוד
+      </span>
+    );
+  }
+  if (status === "queued") {
+    return (
+      <span className="cg-status text-[var(--muted)]">
+        <Clock className="h-4 w-4 shrink-0" aria-hidden="true" />
+        בהמתנה
+      </span>
+    );
+  }
+  return (
+    <span className="cg-status text-[var(--bad)]">
+      <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+      {status === "cancelled" ? "בוטלה" : "נכשלה"}
+    </span>
+  );
+}
+
+function BenchmarkTooltip({ active, payload }: any) {
+  if (!active || !payload?.length) return null;
+  const row = payload[0]?.payload;
+  if (!row) return null;
   return (
     <div
       dir="rtl"
-      className="rounded-[8px] border border-[var(--border-default)] bg-elevated px-3 py-2 text-xs shadow-popover"
+      className="rounded-[7px] px-[13px] py-[9px] text-[13px] leading-[1.65]"
+      style={{
+        backgroundColor: "var(--ink)",
+        color: "var(--paper)",
+        boxShadow: "0 4px 16px rgba(8, 23, 46, 0.18)",
+      }}
     >
-      <div className="mb-1.5 font-semibold text-ink-primary">{label}</div>
-      <div className="space-y-1">
-        {payload.map((entry: any) => (
-          <div key={entry.dataKey} className="flex items-center justify-between gap-4">
-            <span className="flex items-center gap-1.5 text-ink-secondary">
-              <span
-                className="h-2 w-2 rounded-full"
-                style={{ backgroundColor: entry.color }}
-              />
-              {entry.name}
-            </span>
-            <Ltr mono className="font-semibold text-ink-primary">
-              {entry.value}
-            </Ltr>
-          </div>
-        ))}
+      <div className="font-semibold">{row.label}</div>
+      <div>
+        זמן סיום: <Ltr className="font-semibold">{row.timeSec} s</Ltr>
+      </div>
+      <div>
+        אנרגיה למשימה: <Ltr className="font-semibold">{row.energyWh} Wh</Ltr>
       </div>
     </div>
   );
-};
+}
 
 export const JobsPanel: React.FC<JobsPanelProps> = ({
   jobs,
@@ -70,11 +106,17 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
   onUpdatePriority,
   onRunBenchmark,
   onOpenReport,
-  onNavigateToOverview,
+  onOpenNewJob,
+  onSelectJob,
+  topologyDisclosureHe,
 }) => {
   const [runningBench, setRunningBench] = useState(false);
 
-  const handleBench = async () => {
+  const activeJobs = jobs.filter((j) => j.status === "running" || j.status === "queued");
+  const historyJobs = jobs.filter((j) => j.status !== "running" && j.status !== "queued");
+  const completedCount = jobs.filter((j) => j.status === "completed").length;
+
+  const handleBenchmark = async () => {
     setRunningBench(true);
     try {
       await onRunBenchmark(500, 90);
@@ -83,350 +125,367 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
     }
   };
 
-  const chartData = benchmark
+  const benchChartData = benchmark
     ? benchmark.modes.map((m) => ({
-        name:
-          m.mode === "unmanaged"
-            ? "ללא ניהול"
+        label: m.label_he,
+        shortLabel:
+          m.mode === "autonomous_ai"
+            ? "סוכן AI"
             : m.mode === "rule_based"
-            ? "חוקים קבועים"
-            : "סוכן AI אוטונומי",
-        "זמן השלמה בשניות": m.completion_time_sec,
-        "אנרגיה ב-Wh": m.energy_per_job_wh,
-        "חיסכון נטו באחוזים": m.net_energy_savings_pct,
+              ? "חוקים קבועים"
+              : "ללא ניהול",
+        timeSec: Number(m.completion_time_sec.toFixed(1)),
+        energyWh: Number(m.energy_per_job_wh.toFixed(2)),
       }))
     : [];
 
   return (
-    <div className="space-y-5">
-      {/* Jobs List Panel */}
-      <section aria-label="משימות עיבוד מבוזר" className="panel overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
-          <div>
-            <h2 className="text-[13px] font-semibold text-ink-primary">
-              משימות עיבוד מבוזר (ONNX Embeddings)
-            </h2>
-            <p className="text-[11px] text-ink-muted">
-              מעקב חי אחר מקטעים, קצב עיבוד, עדיפויות וזמן משוער לסיום.
-            </p>
+    <div>
+      {/* Page Heading */}
+      <div className="cg-title-row">
+        <div>
+          <h1 className="cg-h1">משימות</h1>
+          <div className="cg-subtitle">
+            <span>{completedCount} משימות הושלמו</span>
+            <i className="cg-divdot" aria-hidden="true" />
+            <span>
+              {activeJobs.length === 0
+                ? "אין משימות פעילות"
+                : activeJobs.length === 1
+                  ? "משימה אחת פעילה כעת"
+                  : `${activeJobs.length} משימות פעילות כעת`}
+            </span>
           </div>
-          <Badge tone="neutral">
-            סה&quot;כ משימות: <Ltr mono className="ms-1">{jobs.length}</Ltr>
-          </Badge>
         </div>
 
-        <div className="p-4">
-          {jobs.length === 0 ? (
-            <EmptyState
-              icon={<ListChecks className="h-4 w-4" />}
-              title="טרם הורצו משימות עיבוד"
-              description="עבור לסקירה המרכזית ושגר מטרת עיבוד בעברית (למשל 500 מסמכים) כדי לראות עיבוד ONNX מבוזר חי."
-              action={
-                <Button variant="primary" size="xs" onClick={onNavigateToOverview}>
-                  עבור לשיגור מטרה
-                </Button>
-              }
-            />
-          ) : (
-            <div className="divide-y divide-[var(--border-subtle)] rounded-[9px] border border-[var(--border-subtle)] bg-canvas/70">
-              {jobs.map((job) => {
-                const st = JOB_STATUS_META[job.status] || JOB_STATUS_META.queued;
-                return (
-                  <div key={job.id} className="space-y-3 p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[13px] font-semibold text-ink-primary">
-                            {job.title}
-                          </span>
-                          <Badge tone={st.tone} dotColor={st.dot} pulse={job.status === "running"}>
-                            {st.label}
-                          </Badge>
-                          <Ltr mono className="text-[11px] text-ink-muted">
-                            {job.id}
-                          </Ltr>
-                        </div>
-                        <p className="line-clamp-1 text-xs text-ink-secondary">{job.goal_text_he}</p>
-                      </div>
+        <Button
+          variant="primary"
+          icon={<Plus className="h-[18px] w-[18px]" />}
+          onClick={onOpenNewJob}
+        >
+          משימה חדשה
+        </Button>
+      </div>
 
-                      <div className="flex shrink-0 items-center gap-2">
-                        <select
-                          aria-label={`עדיפות משימה ${job.id}`}
-                          value={job.priority}
-                          onChange={(e) =>
-                            onUpdatePriority(job.id, e.target.value as JobInfo["priority"])
-                          }
-                          className="h-8 rounded-[7px] border border-[var(--border-default)] bg-surface px-2.5 text-xs text-ink-primary focus:border-[#3B82F6] focus:outline-none"
-                        >
-                          <option value="low">עדיפות: נמוכה</option>
-                          <option value="normal">עדיפות: רגילה</option>
-                          <option value="high">עדיפות: גבוהה</option>
-                          <option value="critical">עדיפות: קריטית</option>
-                        </select>
-                        {job.status === "completed" && (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            icon={<FileCheck2 className="h-3.5 w-3.5 text-[#10B981]" />}
-                            onClick={() => onOpenReport(job.id)}
-                          >
-                            דוח מסכם
-                          </Button>
-                        )}
-                      </div>
-                    </div>
+      {/* Live Running / Queued Work (Shown ONLY when active) */}
+      {activeJobs.length > 0 && (
+        <section className="cg-panel mb-[var(--g)]" aria-label="משימות פעילות">
+          <div className="cg-panel-head">
+            <h2 className="cg-h2">עבודה פעילה כעת</h2>
+            <span className="cg-status text-[13px] font-medium text-[var(--accent)]">
+              <i className="cg-dot blue" aria-hidden="true" />
+              עיבוד מבוזר חי
+            </span>
+          </div>
 
-                    {/* Progress Track */}
-                    <div>
-                      <div className="mb-1.5 flex items-center justify-between text-[11px] text-ink-secondary">
-                        <span>
-                          התקדמות:{" "}
-                          <Ltr mono className="font-semibold text-ink-primary">
-                            {job.completed_docs}/{job.total_docs}
-                          </Ltr>{" "}
-                          מסמכים (<Ltr mono>{job.completed_chunks}/{job.total_chunks}</Ltr> מקטעים)
-                        </span>
-                        <Ltr mono className="font-semibold text-[#60A5FA]">
-                          {job.progress_percent.toFixed(1)}%
-                        </Ltr>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-subtle">
-                        <div
-                          className="h-full rounded-full transition-[width] duration-300 ease-expo"
-                          style={{
-                            width: `${Math.min(100, job.progress_percent)}%`,
-                            backgroundColor: job.status === "completed" ? "#10B981" : "#3B82F6",
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    {/* Compact Metrics Row */}
-                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] text-ink-muted">
-                      <span>
-                        קצב:{" "}
-                        <Ltr mono className="text-ink-primary">
-                          {job.throughput_docs_per_sec.toFixed(1)} docs/s
-                        </Ltr>
-                      </span>
-                      <span className="inline-flex items-center gap-1">
-                        <Clock className="h-3 w-3" aria-hidden="true" />
-                        ETA:{" "}
-                        <Ltr mono className="text-ink-primary">
-                          {job.eta_sec !== null ? `${job.eta_sec.toFixed(0)}s` : "—"}
-                        </Ltr>
-                      </span>
-                      <span>
-                        עמדות:{" "}
-                        <Ltr mono className="text-[#93C5FD]">
-                          {job.assigned_node_ids.join(", ") || "—"}
-                        </Ltr>
-                      </span>
-                      <span>
-                        אנרגיה / חיסכון:{" "}
-                        <Ltr mono className="text-[#34D399]">
-                          {job.energy_consumed_wh.toFixed(2)}Wh · ₪{job.savings_ils.toFixed(4)}
-                        </Ltr>
-                      </span>
-                      <span>
-                        שיבושים / ידני:{" "}
-                        <Ltr mono className="text-ink-primary">
-                          {job.disruptions_handled} / {job.human_interventions}
-                        </Ltr>
-                      </span>
-                      <Ltr mono className="ms-auto text-ink-faint">
-                        {formatTimeLtr(job.created_at)}
-                      </Ltr>
-                    </div>
+          <div className="divide-y divide-[var(--rule)] border-t border-[var(--rule)]">
+            {activeJobs.map((job) => (
+              <div key={job.id} className="px-[var(--pad)] py-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => onSelectJob(job)}
+                      className="cursor-pointer border-0 bg-transparent p-0 text-[16px] font-semibold text-[var(--ink)] hover:text-[var(--accent)]"
+                    >
+                      {renderMixedHebrew(job.title)}
+                    </button>
+                    <Ltr className="text-[13px] text-[var(--soft)]">{job.id}</Ltr>
+                    <JobStatusText status={job.status} />
                   </div>
-                );
-              })}
-            </div>
-          )}
+
+                  <div className="flex flex-wrap items-center gap-4 text-[14px] text-[var(--muted)]">
+                    <label className="flex items-center gap-2 text-[13px]">
+                      <span>עדיפות</span>
+                      <select
+                        value={job.priority}
+                        onChange={(e) =>
+                          onUpdatePriority(job.id, e.target.value as JobInfo["priority"])
+                        }
+                        className="cg-input py-1 text-[13px]"
+                      >
+                        {PRIORITY_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <Ltr className="font-medium text-[var(--ink)]">
+                      {job.completed_docs} / {job.total_docs}
+                    </Ltr>
+                    <Ltr>{job.throughput_docs_per_sec.toFixed(1)} docs/s</Ltr>
+                    {job.eta_sec != null && (
+                      <span>
+                        ETA <Ltr>{Math.round(job.eta_sec)}s</Ltr>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div
+                  className="mt-3 h-[6px] w-full overflow-hidden rounded-full bg-[var(--track)]"
+                  role="progressbar"
+                  aria-valuenow={Math.round(job.progress_percent)}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div
+                    className="h-full rounded-full bg-[var(--blue)] transition-all duration-300"
+                    style={{ width: `${Math.min(100, Math.max(2, job.progress_percent))}%` }}
+                  />
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-[var(--muted)]">
+                  <span>
+                    עמדות: <Ltr>{job.assigned_node_ids.join(", ") || "ממתין להקצאה"}</Ltr>
+                  </span>
+                  <span>
+                    מקטעים: <Ltr>{job.completed_chunks}/{job.total_chunks}</Ltr> · שיבושים שטופלו:{" "}
+                    <Ltr>{job.disruptions_handled}</Ltr>
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Job History Table */}
+      <section className="cg-panel">
+        <div className="cg-panel-head">
+          <h2 className="cg-h2">היסטוריית משימות</h2>
+          <span className="text-[13px] text-[var(--muted)]">
+            עיבוד מקומי · <Ltr>ONNX</Ltr>
+          </span>
         </div>
+
+        {historyJobs.length === 0 ? (
+          <div className="border-t border-[var(--rule)] px-[var(--pad)] py-12 text-center text-[15px] text-[var(--muted)]">
+            טרם הושלמו משימות באשכול. לחץ על ״משימה חדשה״ להרצת עיבוד מסמכים מקומי.
+          </div>
+        ) : (
+          <div className="cg-table-frame">
+            <table className="cg-table" aria-label="היסטוריית משימות">
+              <thead>
+                <tr>
+                  <th>משימה</th>
+                  <th>מצב</th>
+                  <th className="cg-hide-small">מסמכים</th>
+                  <th className="cg-hide-med">קצב עיבוד</th>
+                  <th>אנרגיה</th>
+                  <th className="end">סיום</th>
+                  <th aria-label="דוח" />
+                </tr>
+              </thead>
+              <tbody>
+                {historyJobs.map((job) => (
+                  <tr
+                    key={job.id}
+                    className="cg-row-click"
+                    onClick={() => onSelectJob(job)}
+                  >
+                    <td>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectJob(job);
+                        }}
+                        className="cursor-pointer border-0 bg-transparent p-0 font-medium text-[var(--ink)] hover:text-[var(--accent)]"
+                      >
+                        {renderMixedHebrew(job.title)}
+                      </button>
+                      <small className="cg-hide-med ms-[9px] text-[13px] text-[var(--muted)]">
+                        <Ltr>{job.id}</Ltr>
+                      </small>
+                    </td>
+                    <td>
+                      <JobStatusText status={job.status} />
+                    </td>
+                    <td className="cg-hide-small">
+                      <Ltr>
+                        {job.completed_docs} / {job.total_docs}
+                      </Ltr>
+                    </td>
+                    <td className="cg-hide-med">
+                      <Ltr>{job.throughput_docs_per_sec.toFixed(1)} docs/s</Ltr>
+                    </td>
+                    <td>
+                      <Ltr>{job.energy_consumed_wh.toFixed(2)} Wh</Ltr>
+                    </td>
+                    <td className="end">
+                      <Ltr>{formatTimeLtr(job.completed_at || job.started_at || job.created_at)}</Ltr>
+                    </td>
+                    <td className="end">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenReport(job.id);
+                        }}
+                        className="cg-btn plain"
+                      >
+                        <FileText className="h-4 w-4" aria-hidden="true" />
+                        דוח
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {/* 3-Mode Benchmark Section */}
-      <section aria-label="השוואת 3 מצבי הפעלה" className="panel overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-3">
-          <div className="flex items-center gap-2.5">
-            <BarChart3 className="h-4 w-4 text-[#3B82F6]" aria-hidden="true" />
-            <div>
-              <h2 className="text-[13px] font-semibold text-ink-primary">
-                השוואת 3 מצבי הפעלה · <Ltr className="font-normal text-ink-secondary">3-Mode Benchmark</Ltr>
-              </h2>
-              <p className="text-[11px] text-ink-muted">
-                מדידת הערך של סוכן ה-AI האוטונומי מול אוטומציה סטטית ומצב ללא ניהול על 500 מסמכים.
-              </p>
-            </div>
+      {!benchmark ? (
+        <section className="cg-panel cg-gap-top flex flex-wrap items-center justify-between gap-4 p-[var(--pad)]">
+          <div>
+            <h2 className="cg-h2">השוואת מצבי הפעלה</h2>
+            <p className="mt-[5px] text-[14px] text-[var(--muted)]">
+              טרם נערכה השוואה בין ניהול הסוכן, אוטומציה קבועה והפעלה ללא ניהול.
+            </p>
           </div>
           <Button
-            variant="primary"
-            size="sm"
+            variant="secondary"
             loading={runningBench}
-            icon={<PlayCircle className="h-3.5 w-3.5" />}
-            onClick={handleBench}
+            icon={<ChartNoAxesColumn className="h-[18px] w-[18px]" />}
+            onClick={handleBenchmark}
           >
-            הרץ השוואת 3 מצבים
+            השוואת מצבים
           </Button>
-        </div>
+        </section>
+      ) : (
+        <section className="cg-panel cg-gap-top">
+          <div className="cg-panel-head flex-wrap">
+            <div>
+              <h2 className="cg-h2">השוואת מצבי הפעלה</h2>
+              <p className="mt-1 text-[14px] text-[var(--muted)]">
+                {renderMixedHebrew(benchmark.summary_he)}
+              </p>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={runningBench}
+              icon={<ChartNoAxesColumn className="h-4 w-4" />}
+              onClick={handleBenchmark}
+            >
+              הרצה מחדש
+            </Button>
+          </div>
 
-        <div className="p-4">
-          {!benchmark ? (
-            <EmptyState
-              icon={<BarChart3 className="h-4 w-4" />}
-              title="טרם הופקה השוואת 3 מצבים"
-              description="הפעל את ההשוואה כדי למדוד זמן השלמה, תפוקה, תגובה למשתמש, צריכת Wh ועלות ב-₪ מול חלופות בסיס."
-              action={
-                <Button variant="primary" size="xs" loading={runningBench} onClick={handleBench}>
-                  הרץ השוואה כעת
-                </Button>
-              }
-            />
-          ) : (
-            <div className="space-y-4">
-              <div className="flex items-start gap-2.5 rounded-[8px] border border-[var(--status-available-border)] bg-[var(--status-available-bg)] px-3.5 py-2.5 text-xs text-[#A7F3D0]">
-                <Award className="mt-0.5 h-4 w-4 shrink-0 text-[#10B981]" aria-hidden="true" />
-                <span className="leading-relaxed">{benchmark.summary_he}</span>
-              </div>
-
-              {/* Table */}
-              <div className="overflow-x-auto rounded-[9px] border border-[var(--border-subtle)]">
-                <table className="w-full text-start text-xs">
-                  <thead className="border-b border-[var(--border-subtle)] bg-canvas text-[11px] font-medium text-ink-muted">
-                    <tr>
-                      <th className="px-3.5 py-2.5 text-start">מצב הפעלה</th>
-                      <th className="px-3 py-2.5 text-center">זמן השלמה</th>
-                      <th className="px-3 py-2.5 text-center">קצב (docs/s)</th>
-                      <th className="px-3 py-2.5 text-center">ניצולת</th>
-                      <th className="px-3 py-2.5 text-center">תגובה למשתמש</th>
-                      <th className="px-3 py-2.5 text-center">אנרגיה (Wh)</th>
-                      <th className="px-3 py-2.5 text-center">חיסכון נטו</th>
-                      <th className="px-3 py-2.5 text-center">עלות (₪)</th>
-                      <th className="px-3 py-2.5 text-center">ידני</th>
+          <div className="cg-table-frame">
+            <table className="cg-table" aria-label="השוואת שלושת מצבי ההפעלה">
+              <thead>
+                <tr>
+                  <th>מצב הפעלה</th>
+                  <th>זמן סיום</th>
+                  <th>קצב עיבוד</th>
+                  <th>ניצולת</th>
+                  <th>תגובה למשתמש</th>
+                  <th>אנרגיה</th>
+                  <th>חיסכון</th>
+                  <th>עלות</th>
+                  <th className="end">התערבות ידנית</th>
+                </tr>
+              </thead>
+              <tbody>
+                {benchmark.modes.map((m) => {
+                  const isAi = m.mode === "autonomous_ai";
+                  return (
+                    <tr
+                      key={m.mode}
+                      style={isAi ? { backgroundColor: "var(--tint)" } : undefined}
+                    >
+                      <td className={`font-semibold ${isAi ? "text-[var(--accent)]" : "text-[var(--ink)]"}`}>
+                        {m.label_he}
+                      </td>
+                      <td>
+                        <Ltr>{m.completion_time_sec.toFixed(1)} s</Ltr>
+                      </td>
+                      <td>
+                        <Ltr>{m.throughput_docs_per_sec.toFixed(1)} docs/s</Ltr>
+                      </td>
+                      <td>
+                        <Ltr>{m.resource_utilization_pct.toFixed(0)}%</Ltr>
+                      </td>
+                      <td>
+                        <Ltr>{Math.round(m.user_return_response_ms)} ms</Ltr>
+                      </td>
+                      <td>
+                        <Ltr>{m.energy_per_job_wh.toFixed(2)} Wh</Ltr>
+                      </td>
+                      <td className={m.net_energy_savings_pct > 0 ? "font-semibold text-[var(--good)]" : ""}>
+                        <Ltr>{m.net_energy_savings_pct.toFixed(1)}%</Ltr>
+                      </td>
+                      <td>
+                        <Ltr>₪{m.cost_per_job_ils.toFixed(4)}</Ltr>
+                      </td>
+                      <td className="end">
+                        <Ltr>{m.human_interventions}</Ltr>
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--border-subtle)]">
-                    {benchmark.modes.map((m) => {
-                      const isAi = m.mode === "autonomous_ai";
-                      return (
-                        <tr
-                          key={m.mode}
-                          className={isAi ? "bg-[var(--status-processing-bg)]" : "bg-surface"}
-                        >
-                          <td className="px-3.5 py-3">
-                            <div
-                              className={`font-semibold ${
-                                isAi ? "text-[#93C5FD]" : "text-ink-primary"
-                              }`}
-                            >
-                              {m.label_he}
-                            </div>
-                            <div className="mt-0.5 text-[11px] text-ink-muted">
-                              {m.description_he}
-                            </div>
-                          </td>
-                          <td className="px-3 py-3 text-center">
-                            <Ltr mono className="text-ink-primary">
-                              {m.completion_time_sec}s
-                            </Ltr>
-                          </td>
-                          <td className="px-3 py-3 text-center">
-                            <Ltr mono className="text-ink-primary">
-                              {m.throughput_docs_per_sec}
-                            </Ltr>
-                          </td>
-                          <td className="px-3 py-3 text-center">
-                            <Ltr mono className="text-ink-primary">
-                              {m.resource_utilization_pct}%
-                            </Ltr>
-                          </td>
-                          <td className="px-3 py-3 text-center">
-                            <Ltr
-                              mono
-                              className={`font-semibold ${
-                                m.user_return_response_ms < 1000
-                                  ? "text-[#34D399]"
-                                  : "text-[#FCD34D]"
-                              }`}
-                            >
-                              {Math.round(m.user_return_response_ms)}ms
-                            </Ltr>
-                          </td>
-                          <td className="px-3 py-3 text-center">
-                            <Ltr mono className="text-ink-primary">
-                              {m.energy_per_job_wh.toFixed(2)}
-                            </Ltr>
-                          </td>
-                          <td className="px-3 py-3 text-center">
-                            <Ltr
-                              mono
-                              className={`font-semibold ${
-                                isAi ? "text-[#34D399]" : "text-ink-secondary"
-                              }`}
-                            >
-                              {m.net_energy_savings_pct.toFixed(1)}%
-                            </Ltr>
-                          </td>
-                          <td className="px-3 py-3 text-center">
-                            <Ltr mono className="text-ink-primary">
-                              ₪{m.cost_per_job_ils.toFixed(4)}
-                            </Ltr>
-                          </td>
-                          <td className="px-3 py-3 text-center">
-                            <Ltr
-                              mono
-                              className={`font-bold ${
-                                m.human_interventions === 0 ? "text-[#34D399]" : "text-[#FCA5A5]"
-                              }`}
-                            >
-                              {m.human_interventions}
-                            </Ltr>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
 
-              {/* Chronological / Categorical Chart in explicit LTR wrapper with RTL Tooltip */}
-              <div
-                dir="ltr"
-                className="h-64 w-full rounded-[9px] border border-[var(--border-subtle)] bg-canvas p-3"
-              >
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={chartData} margin={{ top: 10, right: 16, left: 0, bottom: 4 }}>
-                    <CartesianGrid
-                      vertical={false}
-                      stroke="rgba(255,255,255,0.06)"
-                      strokeDasharray="3 3"
-                    />
-                    <XAxis
-                      dataKey="name"
-                      stroke="#7C8396"
-                      tick={{ fill: "#A6ACB8", fontSize: 12 }}
-                      axisLine={{ stroke: "rgba(255,255,255,0.08)" }}
-                      tickLine={false}
-                    />
-                    <YAxis
-                      stroke="#7C8396"
-                      tick={{ fill: "#7C8396", fontSize: 11 }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    <Tooltip content={<BenchmarkTooltip />} cursor={{ fill: "rgba(255,255,255,0.03)" }} />
-                    <Legend wrapperStyle={{ fontSize: 11, color: "#A6ACB8" }} />
-                    <Bar dataKey="זמן השלמה בשניות" fill="#3B82F6" radius={[4, 4, 0, 0]} maxBarSize={36} />
-                    <Bar dataKey="אנרגיה ב-Wh" fill="#F59E0B" radius={[4, 4, 0, 0]} maxBarSize={36} />
-                    <Bar dataKey="חיסכון נטו באחוזים" fill="#10B981" radius={[4, 4, 0, 0]} maxBarSize={36} />
-                  </BarChart>
-                </ResponsiveContainer>
+          {/* Clean Comparison Bar Chart (LTR chronological/categorical order) */}
+          <div className="border-t border-[var(--rule)] px-[var(--pad)] py-6">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <span className="text-[14px] font-medium text-[var(--ink)]">
+                השוואת זמן סיום (<Ltr>s</Ltr>) וצריכת אנרגיה (<Ltr>Wh</Ltr>)
+              </span>
+              <div className="cg-key mt-0">
+                <span>
+                  <i style={{ borderColor: "var(--graph)" }} />
+                  זמן סיום (<Ltr>s</Ltr>)
+                </span>
+                <span>
+                  <i style={{ borderColor: "var(--ok)" }} />
+                  אנרגיה (<Ltr>Wh</Ltr>)
+                </span>
               </div>
             </div>
-          )}
-        </div>
-      </section>
+
+            <div className="h-[220px] w-full" dir="ltr">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={benchChartData} margin={{ top: 8, right: 16, left: 0, bottom: 4 }} barGap={10}>
+                  <CartesianGrid vertical={false} stroke="var(--line)" strokeDasharray="3 4" />
+                  <XAxis
+                    dataKey="shortLabel"
+                    tick={{ fill: "var(--muted)", fontSize: 13 }}
+                    axisLine={{ stroke: "var(--line)" }}
+                    tickLine={false}
+                    tickMargin={8}
+                  />
+                  <YAxis
+                    width={42}
+                    tick={{ fill: "var(--soft)", fontSize: 12 }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip content={<BenchmarkTooltip />} cursor={{ fill: "var(--wash)" }} />
+                  <Bar dataKey="timeSec" name="זמן סיום" fill="var(--graph)" radius={[5, 5, 0, 0]} maxBarSize={44} />
+                  <Bar dataKey="energyWh" name="אנרגיה" fill="var(--ok)" radius={[5, 5, 0, 0]} maxBarSize={44} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Quiet Disclosure Footer */}
+      <footer className="cg-source">
+        <Info className="h-[15px] w-[15px] shrink-0" aria-hidden="true" />
+        <span>
+          {topologyDisclosureHe ||
+            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני העמדות, ההספק והמעבר למצב שינה מבוססים על סימולציה."}
+        </span>
+      </footer>
     </div>
   );
 };

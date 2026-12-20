@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useId, useRef } from "react";
 import { X } from "lucide-react";
 
 interface DialogShellProps {
@@ -7,16 +7,16 @@ interface DialogShellProps {
   title: React.ReactNode;
   subtitle?: React.ReactNode;
   variant?: "modal" | "drawer";
+  size?: "md" | "lg";
   headerActions?: React.ReactNode;
   id?: string;
   children: React.ReactNode;
 }
 
 /**
- * Accessible dialog & RTL slide-over drawer primitive:
- * - role="dialog", aria-modal="true"
- * - Escape key dismissal + backdrop click dismissal
- * - Captures initial focus and restores focus to triggering control on close
+ * Accessible reference-styled modal & RTL drawer shell:
+ * - Default modal matches ComputeGrid-Reference.html (max-width: 570px, 17px radius, sticky header)
+ * - Escape key dismissal, backdrop click dismissal, focus capture and restoration
  */
 export const DialogShell: React.FC<DialogShellProps> = ({
   open,
@@ -24,10 +24,12 @@ export const DialogShell: React.FC<DialogShellProps> = ({
   title,
   subtitle,
   variant = "modal",
+  size = "md",
   headerActions,
   id,
   children,
 }) => {
+  const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
@@ -57,12 +59,14 @@ export const DialogShell: React.FC<DialogShellProps> = ({
   if (!open) return null;
 
   const isDrawer = variant === "drawer";
+  const widthClass = size === "lg" ? "max-w-[820px]" : "max-w-[570px]";
 
   return (
     <div
       className={`fixed inset-0 z-50 flex ${
-        isDrawer ? "justify-end" : "items-center justify-center p-4 sm:p-6"
-      } bg-black/70 backdrop-blur-[2px]`}
+        isDrawer ? "justify-end" : "items-center justify-center p-4"
+      }`}
+      style={{ backgroundColor: "rgba(8, 23, 46, 0.35)" }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -72,27 +76,25 @@ export const DialogShell: React.FC<DialogShellProps> = ({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         tabIndex={-1}
         className={
           isDrawer
-            ? "animate-cg-drawer flex h-full w-full max-w-[460px] flex-col border-s border-[var(--border-default)] bg-surface shadow-dialog outline-none"
-            : "animate-cg-fade flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[12px] border border-[var(--border-default)] bg-surface shadow-dialog outline-none"
+            ? "animate-cg-fade flex h-full w-full max-w-[480px] flex-col border-s border-[var(--line)] bg-[var(--paper)] text-[var(--ink)] shadow-dialog outline-none"
+            : `animate-cg-fade flex max-h-[88dvh] w-full ${widthClass} flex-col overflow-hidden rounded-[17px] border border-[var(--line)] bg-[var(--paper)] text-[var(--ink)] shadow-dialog outline-none`
         }
       >
-        <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
+        <div className="sticky top-0 z-10 flex items-center justify-between gap-4 border-b border-[var(--line)] bg-[var(--paper)] px-[23px] py-[18px]">
           <div className="min-w-0">
-            <div className="text-[15px] font-semibold leading-snug text-ink-primary">{title}</div>
-            {subtitle && <div className="mt-0.5 text-xs text-ink-secondary">{subtitle}</div>}
+            <h2 id={titleId} className="cg-h2 truncate">
+              {title}
+            </h2>
+            {subtitle && <div className="mt-0.5 text-[13px] text-[var(--muted)]">{subtitle}</div>}
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {headerActions}
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="סגור חלון"
-              className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[7px] text-ink-secondary transition-colors hover:bg-elevated hover:text-ink-primary"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
+            <button type="button" onClick={onClose} aria-label="סגירה" className="cg-round">
+              <X className="h-[18px] w-[18px]" aria-hidden="true" />
             </button>
           </div>
         </div>

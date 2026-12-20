@@ -1,540 +1,508 @@
-import React, { useState } from "react";
+import React from "react";
 import {
-  Activity,
+  ArrowDownRight,
   ArrowLeft,
-  Brain,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  CircuitBoard,
+  Clock,
   Cpu,
   FileText,
-  Gauge,
   Info,
+  Loader2,
   Play,
-  Shield,
+  Plus,
   ShieldAlert,
-  Sparkles,
+  Workflow,
+  XCircle,
   Zap,
 } from "lucide-react";
-import {
-  DEMO_DEFAULT_GOAL,
-  STATUS_META,
-  formatTimeLtr,
-  type AgentLogEntry,
-  type EnergySnapshot,
-  type JobInfo,
-  type NodeInfo,
-  type PlannerStatus,
-  type PolicySettings,
-} from "../types";
 import type { NavTab } from "../App";
-import { Badge } from "./ui/Badge";
+import type { AgentLogEntry, EnergySnapshot, JobInfo, NodeInfo, PolicySettings } from "../types";
+import { formatTimeLtr } from "../types";
+import {
+  renderMixedHebrew,
+  summarizeDecision,
+  topologyLabelHe,
+} from "../utils/hebrewFormat";
 import { Button } from "./ui/Button";
-import { EmptyState } from "./ui/EmptyState";
 import { Ltr } from "./ui/Ltr";
+import { PowerChart } from "./ui/PowerChart";
 
 interface KpiOverviewProps {
   nodes: NodeInfo[];
   jobs: JobInfo[];
-  agentLogs: AgentLogEntry[];
   energySnapshots: EnergySnapshot[];
+  agentLogs: AgentLogEntry[];
   policy: PolicySettings;
-  planner: PlannerStatus;
+  deploymentTopology: string;
   topologyDisclosureHe: string;
-  onSubmitGoal: (
-    goalTextHe: string,
-    opts?: { docCount?: number; deadlineSec?: number; powerCapWatts?: number | null }
-  ) => Promise<any>;
-  onSelectNode: (nodeId: string) => void;
-  onNavigateTab: (tab: NavTab) => void;
+  onOpenNewJob: () => void;
+  onNavigate: (tab: NavTab) => void;
+  onSelectJob: (job: JobInfo) => void;
+  onOpenDecision: (decisionId: number) => void;
+}
+
+function eventIcon(entry: AgentLogEntry) {
+  if (entry.policy_verdict === "blocked") return ShieldAlert;
+  const t = entry.event_type.toUpperCase();
+  if (t.includes("POWER") || t.includes("ENERGY")) return Zap;
+  if (t.includes("COMPLETED")) return Check;
+  if (t.includes("PLAN_CREATED") || t.includes("PLAN_SUMMARY") || t.includes("GOAL")) return Play;
+  if (t.includes("REPLAN") || t.includes("USER_RETURN") || t.includes("OFFLINE")) return Workflow;
+  return FileText;
+}
+
+function statusRank(status: NodeInfo["status"]): number {
+  switch (status) {
+    case "processing":
+      return 0;
+    case "available":
+      return 1;
+    case "user_active":
+      return 2;
+    case "sleep":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+function stripColorClass(status: NodeInfo["status"]): string {
+  switch (status) {
+    case "processing":
+      return "blue";
+    case "available":
+      return "ok";
+    case "user_active":
+      return "busy";
+    case "sleep":
+      return "idle";
+    default:
+      return "bad";
+  }
+}
+
+function JobStatusCell({ status }: { status: JobInfo["status"] }) {
+  if (status === "completed") {
+    return (
+      <span className="cg-status text-[var(--good)]">
+        <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+        הושלמה
+      </span>
+    );
+  }
+  if (status === "running") {
+    return (
+      <span className="cg-status text-[var(--accent)]">
+        <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+        בעיבוד
+      </span>
+    );
+  }
+  if (status === "queued") {
+    return (
+      <span className="cg-status text-[var(--muted)]">
+        <Clock className="h-4 w-4 shrink-0" aria-hidden="true" />
+        בהמתנה
+      </span>
+    );
+  }
+  return (
+    <span className="cg-status text-[var(--bad)]">
+      <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+      {status === "cancelled" ? "בוטלה" : "נכשלה"}
+    </span>
+  );
 }
 
 export const KpiOverview: React.FC<KpiOverviewProps> = ({
   nodes,
   jobs,
-  agentLogs,
   energySnapshots,
+  agentLogs,
   policy,
-  planner,
+  deploymentTopology,
   topologyDisclosureHe,
-  onSubmitGoal,
-  onSelectNode,
-  onNavigateTab,
+  onOpenNewJob,
+  onNavigate,
+  onSelectJob,
+  onOpenDecision,
 }) => {
-  const [goalText, setGoalText] = useState(DEMO_DEFAULT_GOAL);
-  const [deadlineSec, setDeadlineSec] = useState<number>(90);
-  const [submitting, setSubmitting] = useState(false);
+  const totalNodes = nodes.length;
+  const connectedNodes = nodes.filter((n) => n.connected).length;
+  const processingNodes = nodes.filter((n) => n.status === "processing").length;
+  const availableNodes = nodes.filter((n) => n.status === "available").length;
+  const userActiveNodes = nodes.filter((n) => n.status === "user_active").length;
+  const sleepNodes = nodes.filter((n) => n.status === "sleep").length;
+  const offlineNodes = nodes.filter((n) => n.status === "offline" || n.status === "error").length;
 
-  const onlineNodes = nodes.filter((n) => n.status !== "offline" && n.status !== "error");
-  const processingCount = nodes.filter((n) => n.status === "processing").length;
-  const availableCount = nodes.filter((n) => n.status === "available").length;
-  const userActiveCount = nodes.filter((n) => n.status === "user_active").length;
-  const sleepCount = nodes.filter((n) => n.status === "sleep").length;
-  const offlineCount = nodes.filter((n) => n.status === "offline" || n.status === "error").length;
+  const freeCores = nodes
+    .filter((n) => n.status === "available")
+    .reduce((sum, n) => sum + n.cpu_cores, 0);
 
-  const freeCpuCores = nodes
-    .filter((n) => n.status === "available" || n.status === "processing")
-    .reduce((acc, n) => acc + n.cpu_cores, 0);
-  const availableGpus = nodes.filter(
-    (n) => (n.status === "available" || n.status === "processing") && Boolean(n.gpu_profile)
-  ).length;
+  const availableGpus = nodes.filter((n) => n.status === "available" && Boolean(n.gpu_profile)).length;
 
   const latestSnap = energySnapshots[energySnapshots.length - 1];
-  const liveWatts =
+  const actualWatts =
     latestSnap?.actual_watts ??
-    nodes.reduce((acc, n) => acc + (n.status === "offline" ? 0 : n.estimated_watts), 0);
+    nodes.reduce((sum, n) => sum + (n.status === "offline" ? 0 : n.estimated_watts), 0);
   const baselineWatts =
     latestSnap?.baseline_watts ??
     nodes.reduce(
-      (acc, n) => acc + (n.status === "offline" ? 0 : Math.max(n.idle_watts, n.estimated_watts)),
+      (sum, n) => sum + (n.status === "user_active" ? n.estimated_watts : n.idle_watts),
       0
     );
-  const savedWattsNow = Math.max(0, baselineWatts - liveWatts);
 
-  const activeJob = jobs.find((j) => j.status === "running") || jobs[0] || null;
-  const totalCompletedDocs = jobs.reduce((acc, j) => acc + j.completed_docs, 0);
-  const totalSavingsIls =
-    (latestSnap?.cumulative_savings_ils || 0) +
-    jobs.reduce((acc, j) => acc + j.savings_ils, 0);
+  const wattsDelta = baselineWatts - actualWatts;
+  const savingsPct = baselineWatts > 0 ? (wattsDelta / baselineWatts) * 100 : 0;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!goalText.trim() || submitting) return;
-    setSubmitting(true);
-    try {
-      await onSubmitGoal(goalText.trim(), { deadlineSec });
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  const lastUpdateIso =
+    latestSnap?.timestamp ||
+    nodes.map((n) => n.updated_at).sort().slice(-1)[0] ||
+    null;
+
+  const activeJob = jobs.find((j) => j.status === "running");
+  const recentJobs = jobs.slice(0, 4);
+  const recentDecisions = [...agentLogs].reverse().slice(0, 3);
+  const sortedStripNodes = [...nodes].sort(
+    (a, b) => statusRank(a.status) - statusRank(b.status) || a.node_id.localeCompare(b.node_id)
+  );
+
+  const statusRows: Array<{ key: string; dot: string; label: string; count: number }> = [
+    ...(processingNodes > 0
+      ? [{ key: "processing", dot: "blue", label: "מבצעות עיבוד", count: processingNodes }]
+      : []),
+    { key: "available", dot: "ok", label: "זמינות לעיבוד", count: availableNodes },
+    { key: "user_active", dot: "busy", label: "בשימוש העובדים", count: userActiveNodes },
+    { key: "sleep", dot: "idle", label: "במצב שינה", count: sleepNodes },
+    ...(offlineNodes > 0
+      ? [{ key: "offline", dot: "bad", label: "תקלה או ניתוק", count: offlineNodes }]
+      : []),
+  ];
 
   return (
-    <div className="space-y-4">
-      {/* Unified Hairline-Divided Metric Strip (Vercel / Datadog craft) */}
-      <section
-        aria-label="מדדי אשכול בזמן אמת"
-        className="panel grid grid-cols-1 divide-y divide-[var(--border-subtle)] sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x lg:divide-x-reverse"
-      >
-        {/* 1. Cluster Nodes */}
-        <div className="p-4">
-          <div className="flex items-center justify-between text-xs text-ink-secondary">
-            <span>עמדות באשכול</span>
-            <Activity className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <Ltr mono className="text-2xl font-semibold tracking-tight text-ink-primary">
-              {onlineNodes.length}/{nodes.length}
-            </Ltr>
-            <span className="text-xs text-ink-muted">מחוברות</span>
-          </div>
-          <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-ink-secondary">
-            <span className="inline-flex items-center gap-1">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#3B82F6]" />
-              <Ltr mono>{processingCount}</Ltr> עיבוד
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#10B981]" />
-              <Ltr mono>{availableCount}</Ltr> זמינות
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B]" />
-              <Ltr mono>{userActiveCount}</Ltr> משתמש
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#64748B]" />
-              <Ltr mono>{sleepCount}</Ltr> שינה
-            </span>
-            {offlineCount > 0 && (
-              <span className="inline-flex items-center gap-1 text-[#FCA5A5]">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#EF4444]" />
-                <Ltr mono>{offlineCount}</Ltr> תקלה
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* 2. Compute Capacity */}
-        <div className="p-4">
-          <div className="flex items-center justify-between text-xs text-ink-secondary">
-            <span>כוח מחשוב זמין / פעיל</span>
-            <Cpu className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <Ltr mono className="text-2xl font-semibold tracking-tight text-ink-primary">
-              {freeCpuCores}
-            </Ltr>
-            <span className="text-xs text-ink-muted">ליבות CPU זמינות</span>
-          </div>
-          <div className="mt-2.5 flex items-center justify-between text-[11px] text-ink-muted">
-            <span>פרופילי GPU זמינים</span>
-            <span className="text-ink-secondary">
-              <Ltr mono>{availableGpus}</Ltr> (סימולציה)
-            </span>
-          </div>
-        </div>
-
-        {/* 3. Real ONNX Embeddings */}
-        <div className="p-4">
-          <div className="flex items-center justify-between text-xs text-ink-secondary">
-            <span>מסמכי Embeddings (ONNX)</span>
-            <FileText className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <Ltr mono className="text-2xl font-semibold tracking-tight text-ink-primary">
-              {activeJob ? `${activeJob.completed_docs}/${activeJob.total_docs}` : totalCompletedDocs}
-            </Ltr>
-            <span className="text-xs text-ink-muted">מסמכים</span>
-          </div>
-          <div className="mt-2.5 flex items-center justify-between text-[11px] text-ink-muted">
-            <span>מודל מקומי</span>
-            <Ltr mono className="text-ink-secondary">
-              multilingual-e5-small
-            </Ltr>
-          </div>
-        </div>
-
-        {/* 4. Power & Savings */}
-        <div className="p-4">
-          <div className="flex items-center justify-between text-xs text-ink-secondary">
-            <span>הספק אשכול וחיסכון</span>
-            <Zap className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <Ltr mono className="text-2xl font-semibold tracking-tight text-ink-primary">
-              {Math.round(liveWatts)}W
-            </Ltr>
-            <Ltr mono className="text-xs font-medium text-[#34D399]">
-              -{Math.round(savedWattsNow)}W
-            </Ltr>
-          </div>
-          <div className="mt-2.5 flex items-center justify-between text-[11px] text-ink-muted">
+    <div>
+      {/* Page Title & Primary Action */}
+      <div className="cg-title-row">
+        <div>
+          <h1 className="cg-h1">סקירת האשכול</h1>
+          <div className="cg-subtitle">
+            <span>{topologyLabelHe(deploymentTopology)}</span>
+            <i className="cg-divdot" aria-hidden="true" />
             <span>
-              {policy.max_cluster_power_watts ? (
-                <>
-                  מגבלה פעילה: <Ltr mono>{Math.round(policy.max_cluster_power_watts)}W</Ltr>
-                </>
-              ) : (
-                <>
-                  תעריף <Ltr mono>₪{policy.tariff_ils_per_kwh.toFixed(2)}/kWh</Ltr>
-                </>
-              )}
+              עודכן ב־<Ltr>{formatTimeLtr(lastUpdateIso)}</Ltr>
             </span>
-            <Ltr mono className="font-medium text-[#34D399]">
-              ₪{totalSavingsIls.toFixed(4)}
-            </Ltr>
           </div>
         </div>
-      </section>
 
-      {/* Linear-Style Hebrew Goal Command Composer */}
-      <section aria-label="הזנת מטרה אסטרטגית לסוכן" className="panel overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
-          <div className="flex items-center gap-2.5">
-            <Brain className="h-4 w-4 text-[#3B82F6]" aria-hidden="true" />
-            <h2 className="text-[13px] font-semibold text-ink-primary">
-              הזנת מטרה אסטרטגית בשפה טבעית (עברית)
-            </h2>
-            <Badge tone={planner.ollama_available ? "info" : "neutral"}>
-              {planner.active_label_he}
-            </Badge>
-          </div>
+        <div className="flex items-center gap-3">
           <Button
-            variant="ghost"
-            size="xs"
-            icon={<Sparkles className="h-3.5 w-3.5 text-[#3B82F6]" />}
-            onClick={() => {
-              setGoalText(DEMO_DEFAULT_GOAL);
-              setDeadlineSec(90);
-            }}
+            variant="primary"
+            icon={<Plus className="h-[18px] w-[18px]" />}
+            onClick={onOpenNewJob}
           >
-            טען תרחיש הדגמה (500 מסמכים)
+            משימה חדשה
           </Button>
         </div>
+      </div>
 
-        <form onSubmit={handleSubmit} className="p-4">
-          <label htmlFor="goal-input" className="sr-only">
-            תיאור מטרת העיבוד בעברית
-          </label>
-          <textarea
-            id="goal-input"
-            rows={2}
-            value={goalText}
-            onChange={(e) => setGoalText(e.target.value)}
-            placeholder="תאר את מטרת העיבוד, זמן היעד ואילוצי האנרגיה בעברית..."
-            className="w-full resize-none rounded-[8px] border border-[var(--border-default)] bg-canvas px-3.5 py-2.5 text-[13px] leading-relaxed text-ink-primary placeholder-ink-faint transition-colors focus:border-[#3B82F6] focus:outline-none"
-          />
-
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3 text-xs text-ink-secondary">
-              <label className="inline-flex items-center gap-2">
-                <Gauge className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-                <span>יעד SLA (שניות):</span>
-                <input
-                  type="number"
-                  min={20}
-                  max={600}
-                  value={deadlineSec}
-                  onChange={(e) => setDeadlineSec(Number(e.target.value) || 90)}
-                  className="h-7 w-20 rounded-[6px] border border-[var(--border-default)] bg-canvas px-2 text-center font-mono text-xs text-ink-primary tabular focus:border-[#3B82F6] focus:outline-none"
-                  dir="ltr"
-                />
-              </label>
-
-              {policy.kill_switch_active && (
-                <Badge tone="danger" dotColor="#EF4444">
-                  <ShieldAlert className="me-1 inline h-3 w-3" />
-                  מתג השבתת חירום פעיל — שחרר לפני שיגור
-                </Badge>
-              )}
-            </div>
-
-            <Button
-              type="submit"
-              variant="primary"
-              size="md"
-              loading={submitting}
-              disabled={!goalText.trim()}
-              icon={<Play className="h-3.5 w-3.5" />}
-            >
-              {submitting ? "מתכנן ומשגר..." : "שגר מטרה לסוכן ה-AI"}
-            </Button>
-          </div>
-        </form>
-      </section>
-
-      {/* Active / Most Recent Job Live Strip */}
+      {/* Live Running Job Progress Strip — shown ONLY while work is actively executing */}
       {activeJob && (
-        <section aria-label="משימת עיבוד פעילה" className="panel p-4">
+        <section
+          aria-label="משימה פעילה כעת"
+          className="cg-panel mb-[var(--g)] px-[var(--pad)] py-[18px]"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
-              <span
-                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                  activeJob.status === "running"
-                    ? "animate-pulse bg-[#3B82F6]"
-                    : activeJob.status === "completed"
-                    ? "bg-[#10B981]"
-                    : "bg-[#64748B]"
-                }`}
-                aria-hidden="true"
-              />
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="truncate text-[13px] font-semibold text-ink-primary">
-                    {activeJob.title}
-                  </span>
-                  <Ltr mono className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-ink-secondary">
-                    {activeJob.id}
-                  </Ltr>
-                </div>
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ink-secondary">
-                  <span>
-                    עמדות:{" "}
-                    <Ltr mono className="text-ink-primary">
-                      {activeJob.assigned_node_ids.join(", ") || "—"}
-                    </Ltr>
-                  </span>
-                  <span>
-                    שיבושים אוטונומיים: <Ltr mono>{activeJob.disruptions_handled}</Ltr>
-                  </span>
-                  <span>
-                    התערבויות ידניות:{" "}
-                    <Ltr mono className="font-semibold text-[#34D399]">
-                      {activeJob.human_interventions}
-                    </Ltr>
-                  </span>
-                </div>
-              </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="cg-status font-semibold text-[var(--accent)]">
+                <i className="cg-dot blue" aria-hidden="true" />
+                בעיבוד כעת
+              </span>
+              <span className="text-[15px] font-semibold text-[var(--ink)]">
+                {renderMixedHebrew(activeJob.title)}
+              </span>
+              <span className="text-[13px] text-[var(--soft)]">
+                <Ltr>{activeJob.id}</Ltr>
+              </span>
             </div>
 
-            <div className="flex items-center gap-4">
-              <div className="flex flex-col items-end gap-0.5">
-                <Ltr block mono className="text-[13px] font-semibold text-ink-primary">
-                  {activeJob.completed_docs}/{activeJob.total_docs} ({activeJob.progress_percent.toFixed(1)}%)
-                </Ltr>
-                <Ltr block mono className="text-[11px] text-ink-muted">
-                  {activeJob.throughput_docs_per_sec.toFixed(1)} docs/s
-                  {activeJob.last_preemption_ms !== null
-                    ? ` · Preempt ${Math.round(activeJob.last_preemption_ms)}ms`
-                    : ""}
-                </Ltr>
-              </div>
-              <Button variant="secondary" size="xs" onClick={() => onNavigateTab("jobs")}>
-                פרטי משימה והשוואה
-              </Button>
+            <div className="flex flex-wrap items-center gap-4 text-[14px] text-[var(--muted)]">
+              <span>
+                <Ltr className="font-semibold text-[var(--ink)]">
+                  {activeJob.completed_docs} / {activeJob.total_docs}
+                </Ltr>{" "}
+                מסמכים (<Ltr>{activeJob.progress_percent.toFixed(0)}%</Ltr>)
+              </span>
+              <Ltr>{activeJob.throughput_docs_per_sec.toFixed(1)} docs/s</Ltr>
+              {activeJob.eta_sec != null && (
+                <span>
+                  זמן משוער: <Ltr>{Math.round(activeJob.eta_sec)}s</Ltr>
+                </span>
+              )}
             </div>
           </div>
 
           <div
-            className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+            className="mt-3 h-[6px] w-full overflow-hidden rounded-full bg-[var(--track)]"
             role="progressbar"
             aria-valuenow={Math.round(activeJob.progress_percent)}
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-label="התקדמות משימת עיבוד"
           >
             <div
-              className="h-full rounded-full transition-[width] duration-300 ease-expo"
-              style={{
-                width: `${Math.min(100, activeJob.progress_percent)}%`,
-                backgroundColor: activeJob.status === "completed" ? "#10B981" : "#3B82F6",
-              }}
+              className="h-full rounded-full bg-[var(--blue)] transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(2, activeJob.progress_percent))}%` }}
             />
           </div>
+
+          {activeJob.assigned_node_ids.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-[var(--muted)]">
+              <span>
+                עמדות משתתפות: <Ltr>{activeJob.assigned_node_ids.join(", ")}</Ltr>
+              </span>
+              <button
+                type="button"
+                className="cg-link text-[13px]"
+                onClick={() => onSelectJob(activeJob)}
+              >
+                פרטי המשימה
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
         </section>
       )}
 
-      {/* Split Operational View: 10-Node Live Matrix + Streamlined Autonomous Decisions */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        {/* Compact Endpoint Matrix */}
-        <section aria-label="תמונת מצב עמדות חיה" className="panel flex flex-col xl:col-span-7">
-          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
-            <h3 className="text-[13px] font-semibold text-ink-primary">
-              מצב עמדות קצה חי
-            </h3>
-            <button
-              type="button"
-              onClick={() => onNavigateTab("nodes")}
-              className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[#60A5FA] transition-colors hover:text-[#93C5FD]"
-            >
-              <span>מפה וטבלה מלאה</span>
-              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
+      {/* Top Asymmetric Split: Cluster Power (Primary 2.07fr) + Workstations Capacity (1fr) */}
+      <div className="cg-split">
+        <section className="cg-panel cg-figure-panel">
+          <div className="cg-measure-hd">
+            <h2 className="cg-h2">הספק האשכול</h2>
+            <div className="cg-key">
+              <span>
+                <i aria-hidden="true" />
+                בפועל
+              </span>
+              <span>
+                <i className="dashed" aria-hidden="true" />
+                ללא ניהול <Ltr>{Math.round(baselineWatts)} W</Ltr>
+              </span>
+            </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5 p-4 sm:grid-cols-5">
-            {nodes.map((node) => {
-              const meta = STATUS_META[node.status] || STATUS_META.available;
-              return (
-                <button
-                  key={node.node_id}
-                  type="button"
-                  onClick={() => onSelectNode(node.node_id)}
-                  className="group flex cursor-pointer flex-col rounded-[8px] border border-[var(--border-subtle)] bg-canvas/80 p-3 text-start transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-elevated"
-                >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span className="flex items-center gap-1.5">
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${
-                          node.status === "processing" ? "animate-pulse" : ""
-                        }`}
-                        style={{ backgroundColor: meta.hex }}
-                        aria-hidden="true"
-                      />
-                      <Ltr mono className="text-xs font-semibold text-ink-primary">
-                        {node.node_id}
-                      </Ltr>
-                    </span>
-                    {node.is_critical && (
-                      <Shield
-                        className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]"
-                        aria-label="עמדה קריטית מוגנת"
-                      />
-                    )}
-                  </div>
+          <div className="cg-measures">
+            <bdi className="cg-value" dir="ltr">
+              {Math.round(actualWatts)} <span className="cg-unit">W</span>
+            </bdi>
 
-                  <span className="mt-1 truncate text-[11px] text-ink-secondary">
-                    {node.display_name_he}
+            <div className="flex items-center gap-[9px]">
+              {baselineWatts > 0 && savingsPct > 0.2 ? (
+                <>
+                  <span className="cg-tick">
+                    <ArrowDownRight className="h-[17px] w-[17px]" aria-hidden="true" />
+                    {savingsPct.toFixed(1)}%
                   </span>
-
-                  {/* Thin CPU Utilization Track */}
-                  <div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-subtle">
-                    <div
-                      className="h-full rounded-full transition-[width] duration-300"
-                      style={{
-                        width: `${Math.min(100, node.cpu_percent)}%`,
-                        backgroundColor: meta.hex,
-                      }}
-                    />
-                  </div>
-
-                  <div className="mt-2 flex items-center justify-between text-[11px] text-ink-muted">
-                    <Ltr mono>{Math.round(node.cpu_percent)}%</Ltr>
-                    <Ltr mono className="text-ink-secondary">
-                      {Math.round(node.estimated_watts)}W
-                    </Ltr>
-                  </div>
-                </button>
-              );
-            })}
+                  <span className="cg-note">פחות מהספק הבסיס</span>
+                </>
+              ) : baselineWatts > 0 && savingsPct < -0.2 ? (
+                <>
+                  <span className="cg-tick warn">
+                    <ArrowUpRight className="h-[17px] w-[17px]" aria-hidden="true" />
+                    {Math.abs(savingsPct).toFixed(1)}%
+                  </span>
+                  <span className="cg-note">מעל הספק הבסיס</span>
+                </>
+              ) : (
+                <span className="cg-note">זהה להספק הבסיס</span>
+              )}
+            </div>
           </div>
+
+          <PowerChart
+            snapshots={energySnapshots}
+            powerCapWatts={policy.max_cluster_power_watts}
+          />
         </section>
 
-        {/* Streamlined Recent Autonomous Decisions */}
-        <section aria-label="החלטות אחרונות של הסוכן" className="panel flex flex-col xl:col-span-5">
-          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
-            <h3 className="text-[13px] font-semibold text-ink-primary">
-              החלטות אחרונות של סוכן ה-AI
-            </h3>
-            <button
-              type="button"
-              onClick={() => onNavigateTab("logs")}
-              className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[#60A5FA] transition-colors hover:text-[#93C5FD]"
-            >
-              <span>יומן מלא</span>
-              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+        <section className="cg-panel cg-capacity">
+          <div className="flex items-center justify-between gap-4">
+            <h2 className="cg-h2">מצב העמדות</h2>
+            <button type="button" className="cg-link" onClick={() => onNavigate("nodes")}>
+              לכל העמדות
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
 
-          <div className="flex-1 p-3">
-            {agentLogs.length === 0 ? (
-              <EmptyState
-                icon={<Brain className="h-4 w-4" />}
-                title="אין עדיין החלטות פעילות"
-                description="שגר מטרה בעברית בחלק העליון כדי לצפות בתכנון האוטונומי, אישורי המדיניות והתכנון מחדש בזמן אמת."
-              />
-            ) : (
-              <div className="max-h-[268px] divide-y divide-[var(--border-subtle)] overflow-y-auto">
-                {[...agentLogs]
-                  .reverse()
-                  .slice(0, 6)
-                  .map((log) => (
-                    <div key={log.id} className="py-2.5 first:pt-1 last:pb-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {log.plan_changed && <Badge tone="warning">תכנון מחדש</Badge>}
-                          <Badge
-                            tone={
-                              log.policy_verdict === "approved"
-                                ? "success"
-                                : log.policy_verdict === "blocked"
-                                ? "danger"
-                                : "neutral"
-                            }
-                          >
-                            {log.policy_verdict === "approved"
-                              ? "אושר"
-                              : log.policy_verdict === "blocked"
-                              ? "נחסם"
-                              : "תצפית"}
-                          </Badge>
-                          <Ltr mono className="text-[10px] text-ink-muted">
-                            {log.event_type}
-                          </Ltr>
-                        </div>
-                        <Ltr mono className="text-[11px] text-ink-faint">
-                          {formatTimeLtr(log.timestamp)}
-                        </Ltr>
-                      </div>
-                      <p className="mt-1.5 line-clamp-2 text-xs font-medium text-ink-primary">
-                        {log.decision_he}
-                      </p>
-                      {log.outcome_he && (
-                        <p className="mt-0.5 line-clamp-1 text-[11px] text-ink-secondary">
-                          {log.outcome_he}
-                        </p>
-                      )}
-                    </div>
-                  ))}
-              </div>
-            )}
+          <div className="cg-measures">
+            <bdi className="cg-value" dir="ltr">
+              {connectedNodes}
+              <span className="cg-unit"> / {totalNodes}</span>
+            </bdi>
+            <span className="cg-note">עמדות מחוברות</span>
           </div>
+
+          <div
+            className="cg-strip"
+            style={{
+              gridTemplateColumns: `repeat(${Math.max(sortedStripNodes.length, 1)}, 1fr)`,
+            }}
+            aria-label="התפלגות מצבי העמדות"
+          >
+            {sortedStripNodes.map((n) => (
+              <span
+                key={n.node_id}
+                className={stripColorClass(n.status)}
+                title={`${n.node_id} · ${n.display_name_he}`}
+              />
+            ))}
+          </div>
+
+          <div className="cg-caplist">
+            {statusRows.map((row) => (
+              <div key={row.key} className="cg-caplist-row">
+                <span className="cg-status">
+                  <i className={`cg-dot ${row.dot}`} aria-hidden="true" />
+                  {row.label}
+                </span>
+                <b>{row.count}</b>
+              </div>
+            ))}
+          </div>
+
+          <footer className="cg-capacity-footer">
+            <span>
+              <Cpu aria-hidden="true" />
+              <Ltr>{freeCores}</Ltr> ליבות פנויות
+            </span>
+            <span>
+              <CircuitBoard aria-hidden="true" />
+              <Ltr>{availableGpus} GPU</Ltr> {availableGpus === 1 ? "זמין" : "זמינים"}
+            </span>
+          </footer>
         </section>
       </div>
 
-      {/* Quiet Single-Line Honesty & Topology Footer Disclosure */}
-      {topologyDisclosureHe && (
-        <div className="flex items-center gap-2 px-1 text-[11px] text-ink-muted">
-          <Info className="h-3.5 w-3.5 shrink-0 text-ink-faint" aria-hidden="true" />
-          <span>{topologyDisclosureHe}</span>
-        </div>
-      )}
+      {/* Bottom Asymmetric Split: Recent Jobs (Primary 2.07fr) + Recent Decisions (1fr) */}
+      <div className="cg-split cg-gap-top">
+        <section className="cg-panel">
+          <div className="cg-panel-head">
+            <h2 className="cg-h2">משימות אחרונות</h2>
+            <button type="button" className="cg-link" onClick={() => onNavigate("jobs")}>
+              לכל המשימות
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          {recentJobs.length === 0 ? (
+            <div className="border-t border-[var(--rule)] px-[var(--pad)] py-10 text-center text-[14px] text-[var(--muted)]">
+              טרם הורצו משימות עיבוד באשכול. לחץ על ״משימה חדשה״ כדי להתחיל.
+            </div>
+          ) : (
+            <div className="cg-table-frame">
+              <table className="cg-table jobshort" aria-label="משימות אחרונות">
+                <thead>
+                  <tr>
+                    <th>משימה</th>
+                    <th>מצב</th>
+                    <th className="cg-hide-small">מסמכים</th>
+                    <th className="cg-hide-med">קצב עיבוד</th>
+                    <th className="end">סיום</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recentJobs.map((job) => (
+                    <tr
+                      key={job.id}
+                      className="cg-row-click"
+                      onClick={() => onSelectJob(job)}
+                    >
+                      <td className="font-medium text-[var(--ink)]">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectJob(job);
+                          }}
+                          className="cursor-pointer border-0 bg-transparent p-0 text-start font-medium text-inherit hover:text-[var(--accent)]"
+                        >
+                          {renderMixedHebrew(job.title)}
+                        </button>
+                      </td>
+                      <td>
+                        <JobStatusCell status={job.status} />
+                      </td>
+                      <td className="cg-hide-small">
+                        <Ltr>
+                          {job.completed_docs} / {job.total_docs}
+                        </Ltr>
+                      </td>
+                      <td className="cg-hide-med">
+                        <Ltr>{job.throughput_docs_per_sec.toFixed(1)} docs/s</Ltr>
+                      </td>
+                      <td className="end">
+                        <Ltr>{formatTimeLtr(job.completed_at || job.started_at || job.created_at)}</Ltr>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="cg-panel">
+          <div className="cg-panel-head">
+            <h2 className="cg-h2">החלטות אחרונות</h2>
+            <button type="button" className="cg-link" onClick={() => onNavigate("logs")}>
+              ליומן המלא
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          {recentDecisions.length === 0 ? (
+            <div className="px-[var(--pad)] pb-8 pt-2 text-center text-[14px] text-[var(--muted)]">
+              טרם נרשמו החלטות אוטונומיות של הסוכן.
+            </div>
+          ) : (
+            <div className="cg-timeline">
+              {recentDecisions.map((entry) => {
+                const Icon = eventIcon(entry);
+                const summary = summarizeDecision(entry);
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    onClick={() => onOpenDecision(entry.id)}
+                    className="cg-event"
+                  >
+                    <span className="cg-event-disc" aria-hidden="true">
+                      <Icon className="h-4 w-4" />
+                    </span>
+                    <span className="cg-event-body">
+                      <span className="cg-event-title">{renderMixedHebrew(summary.title)}</span>
+                      <span className="cg-event-desc">{renderMixedHebrew(summary.detail)}</span>
+                    </span>
+                    <time dir="ltr" className="cg-event-time">
+                      {formatTimeLtr(entry.timestamp).slice(0, 5)}
+                    </time>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Quiet Bottom Transparency Note */}
+      <footer className="cg-source">
+        <Info className="h-[15px] w-[15px] shrink-0" aria-hidden="true" />
+        <span>
+          {topologyDisclosureHe ||
+            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני העמדות, ההספק והמעבר למצב שינה מבוססים על סימולציה."}
+        </span>
+      </footer>
     </div>
   );
 };

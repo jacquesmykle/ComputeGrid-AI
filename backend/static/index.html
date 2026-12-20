@@ -1,13 +1,23 @@
 <!doctype html>
-<html lang="he" dir="rtl" class="dark">
+<html lang="he" dir="rtl" data-tone="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ComputeGrid AI — ניהול מחשוב ואנרגיה אוטונומי</title>
-    <script type="module" crossorigin src="/assets/index-BKik1FwJ.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-CyHJUhag.css">
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("cg-tone");
+          if (saved === "dark" || saved === "light") {
+            document.documentElement.dataset.tone = saved;
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-Ba7GOu7p.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DJajiRBv.css">
   </head>
-  <body class="bg-canvas text-ink-primary antialiased">
+  <body>
     <div id="root"></div>
   </body>
 </html>

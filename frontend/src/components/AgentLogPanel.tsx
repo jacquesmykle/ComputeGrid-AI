@@ -1,338 +1,407 @@
-import React, { useMemo, useState } from "react";
-import {
-  Brain,
-  CheckCircle2,
-  RefreshCw,
-  Search,
-  ShieldAlert,
-  ShieldCheck,
-  Wrench,
-} from "lucide-react";
-import { formatTimeLtr, type AgentLogEntry, type PolicyAuditEntry } from "../types";
-import { Badge } from "./ui/Badge";
-import { Button } from "./ui/Button";
-import { EmptyState } from "./ui/EmptyState";
+import React, { useEffect, useMemo, useState } from "react";
+import { Info, Search } from "lucide-react";
+import type { AgentLogEntry, PolicyAuditEntry } from "../types";
+import { formatTimeLtr } from "../types";
+import { renderMixedHebrew, summarizeAudit, summarizeDecision } from "../utils/hebrewFormat";
 import { Ltr } from "./ui/Ltr";
 
 interface AgentLogPanelProps {
   agentLogs: AgentLogEntry[];
   policyAudits: PolicyAuditEntry[];
-  onNavigateToOverview: () => void;
+  initialSelectedDecisionId?: number | null;
+  onClearInitialSelection?: () => void;
+  topologyDisclosureHe?: string;
 }
 
-type LogFilter = "all" | "replan" | "approved" | "blocked";
+type OutcomeFilter = "" | "אושר" | "תכנון מחדש" | "נחסם";
 
 export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
   agentLogs,
   policyAudits,
-  onNavigateToOverview,
+  initialSelectedDecisionId,
+  onClearInitialSelection,
+  topologyDisclosureHe,
 }) => {
-  const [view, setView] = useState<"decisions" | "audits">("decisions");
-  const [filter, setFilter] = useState<LogFilter>("all");
-  const [search, setSearch] = useState("");
+  const [mode, setMode] = useState<"decisions" | "audits">("decisions");
+  const [outcomeFilter, setOutcomeFilter] = useState<OutcomeFilter>("");
+  const [query, setQuery] = useState("");
+  const [selectedId, setSelectedId] = useState<number | null>(null);
 
-  const filteredDecisions = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return [...agentLogs].reverse().filter((log) => {
-      if (filter === "replan" && !log.plan_changed) return false;
-      if (filter === "approved" && log.policy_verdict !== "approved") return false;
-      if (filter === "blocked" && log.policy_verdict !== "blocked") return false;
-      if (!q) return true;
-      return (
-        log.decision_he.toLowerCase().includes(q) ||
-        log.observation_he.toLowerCase().includes(q) ||
-        log.reasoning_he.toLowerCase().includes(q) ||
-        log.event_type.toLowerCase().includes(q) ||
-        (log.tool_name || "").toLowerCase().includes(q)
-      );
-    });
-  }, [agentLogs, filter, search]);
+  useEffect(() => {
+    if (initialSelectedDecisionId != null) {
+      setMode("decisions");
+      setOutcomeFilter("");
+      setQuery("");
+      setSelectedId(initialSelectedDecisionId);
+      onClearInitialSelection?.();
+    }
+  }, [initialSelectedDecisionId, onClearInitialSelection]);
 
-  const filteredAudits = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return policyAudits.filter((a) => {
-      if (filter === "approved" && a.verdict !== "approved") return false;
-      if (filter === "blocked" && a.verdict !== "blocked") return false;
-      if (!q) return true;
-      return (
-        a.reason_he.toLowerCase().includes(q) ||
-        a.action.toLowerCase().includes(q) ||
-        a.rule_name.toLowerCase().includes(q) ||
-        (a.target_node_id || "").toLowerCase().includes(q)
-      );
-    });
-  }, [policyAudits, filter, search]);
+  const decisionItems = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return [...agentLogs]
+      .reverse()
+      .map((entry) => ({ entry, summary: summarizeDecision(entry) }))
+      .filter(({ entry, summary }) => {
+        if (outcomeFilter && summary.outcomeLabel !== outcomeFilter) return false;
+        if (!q) return true;
+        return [
+          summary.title,
+          summary.detail,
+          entry.event_type,
+          entry.observation_he,
+          entry.reasoning_he,
+          entry.decision_he,
+          entry.outcome_he,
+          entry.tool_name || "",
+          entry.job_id || "",
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(q);
+      });
+  }, [agentLogs, outcomeFilter, query]);
+
+  const auditItems = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return [...policyAudits]
+      .map((entry) => ({ entry, summary: summarizeAudit(entry) }))
+      .filter(({ entry, summary }) => {
+        if (outcomeFilter && summary.outcomeLabel !== outcomeFilter) return false;
+        if (!q) return true;
+        return [
+          summary.title,
+          entry.action,
+          entry.rule_name,
+          entry.reason_he,
+          entry.target_node_id || "",
+          entry.actor,
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(q);
+      });
+  }, [policyAudits, outcomeFilter, query]);
+
+  const activeList = mode === "decisions" ? decisionItems : auditItems;
+
+  useEffect(() => {
+    if (activeList.length === 0) {
+      setSelectedId(null);
+      return;
+    }
+    if (!activeList.some((item) => item.entry.id === selectedId)) {
+      setSelectedId(activeList[0].entry.id);
+    }
+  }, [activeList, selectedId]);
+
+  const selectedDecision =
+    mode === "decisions"
+      ? decisionItems.find((d) => d.entry.id === selectedId) ?? decisionItems[0] ?? null
+      : null;
+
+  const selectedAudit =
+    mode === "audits"
+      ? auditItems.find((a) => a.entry.id === selectedId) ?? auditItems[0] ?? null
+      : null;
+
+  const lastTimestamp =
+    agentLogs[agentLogs.length - 1]?.timestamp || policyAudits[0]?.timestamp || null;
+
+  const filterChips: Array<{ value: OutcomeFilter; label: string }> = [
+    { value: "", label: "הכול" },
+    { value: "אושר", label: "אושר" },
+    ...(mode === "decisions"
+      ? [{ value: "תכנון מחדש" as OutcomeFilter, label: "תכנון מחדש" }]
+      : []),
+    { value: "נחסם", label: "נחסם" },
+  ];
+
+  const parseJsonSafe = (raw: string | null) => {
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return raw;
+    }
+  };
 
   return (
-    <div className="space-y-4">
-      {/* Unified Datadog-Style Controls Bar */}
-      <div className="panel flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            className="inline-flex rounded-[7px] border border-[var(--border-default)] bg-canvas p-0.5 text-xs"
-            role="tablist"
-            aria-label="תצוגת יומן"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={view === "decisions"}
-              onClick={() => setView("decisions")}
-              className={`cursor-pointer rounded-[5px] px-3 py-1.5 font-medium transition-colors ${
-                view === "decisions"
-                  ? "bg-elevated text-ink-primary"
-                  : "text-ink-muted hover:text-ink-primary"
-              }`}
-            >
-              יומן החלטות הסוכן (<Ltr mono>{agentLogs.length}</Ltr>)
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={view === "audits"}
-              onClick={() => setView("audits")}
-              className={`cursor-pointer rounded-[5px] px-3 py-1.5 font-medium transition-colors ${
-                view === "audits"
-                  ? "bg-elevated text-ink-primary"
-                  : "text-ink-muted hover:text-ink-primary"
-              }`}
-            >
-              ביקורת מדיניות (<Ltr mono>{policyAudits.length}</Ltr>)
-            </button>
+    <div>
+      {/* Page Heading */}
+      <div className="cg-title-row">
+        <div>
+          <h1 className="cg-h1">יומן החלטות</h1>
+          <div className="cg-subtitle">
+            <span>פעילות הסוכן ובדיקות מדיניות</span>
+            <i className="cg-divdot" aria-hidden="true" />
+            <span>
+              עודכן ב־<Ltr>{formatTimeLtr(lastTimestamp)}</Ltr>
+            </span>
           </div>
-
-          <div className="flex flex-wrap items-center gap-1">
-            {(
-              [
-                { id: "all", label: "הכל" },
-                ...(view === "decisions" ? [{ id: "replan", label: "תכנון מחדש" }] : []),
-                { id: "approved", label: "אושר" },
-                { id: "blocked", label: "נחסם" },
-              ] as Array<{ id: LogFilter; label: string }>
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setFilter(opt.id)}
-                className={`cursor-pointer rounded-[6px] border px-2.5 py-1 text-xs font-medium transition-colors ${
-                  filter === opt.id
-                    ? "border-[var(--border-strong)] bg-elevated text-ink-primary"
-                    : "border-transparent text-ink-secondary hover:bg-canvas hover:text-ink-primary"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="relative">
-          <Search
-            className="pointer-events-none absolute top-1/2 start-2.5 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="חיפוש ביומן (WS-07, תכנון...)"
-            aria-label="חיפוש ביומן החלטות וביקורת מדיניות"
-            className="h-8 w-56 rounded-[7px] border border-[var(--border-default)] bg-canvas pe-3 ps-8 text-xs text-ink-primary placeholder-ink-faint focus:border-[#3B82F6] focus:outline-none"
-          />
         </div>
       </div>
 
-      {/* Streamlined Decision Stream (Zero nested sub-cards) */}
-      {view === "decisions" ? (
-        agentLogs.length === 0 ? (
-          <EmptyState
-            icon={<Brain className="h-4 w-4" />}
-            title="טרם התקבלו החלטות סוכן"
-            description="שגר מטרה בעברית מלוח הסקירה המרכזית כדי לעקוב אחרי תצפיות הסוכן, אישורי מנוע המדיניות ותכנון מחדש בזמן אמת."
-            action={
-              <Button variant="primary" size="xs" onClick={onNavigateToOverview}>
-                עבור לסקירה המרכזית
-              </Button>
-            }
-          />
-        ) : filteredDecisions.length === 0 ? (
-          <EmptyState
-            icon={<Search className="h-4 w-4" />}
-            title="אין החלטות תואמות לסינון"
-            description="נסה להרחיב את הסינון או לנקות את שדה החיפוש."
-            action={
-              <Button
-                variant="secondary"
-                size="xs"
-                onClick={() => {
-                  setFilter("all");
-                  setSearch("");
-                }}
-              >
-                איפוס סינון
-              </Button>
-            }
-          />
-        ) : (
-          <div className="panel divide-y divide-[var(--border-subtle)] overflow-hidden">
-            {filteredDecisions.map((log) => {
-              const isBlocked = log.policy_verdict === "blocked";
-              const isApproved = log.policy_verdict === "approved";
-              return (
-                <article
-                  key={log.id}
-                  className={`p-4 transition-colors hover:bg-elevated/60 ${
-                    log.plan_changed ? "bg-[rgba(245,158,11,0.03)]" : ""
-                  }`}
-                >
-                  {/* Row 1: Compact Metadata Strip */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Ltr
-                        mono
-                        className="rounded bg-subtle px-2 py-0.5 text-[11px] font-medium text-ink-secondary"
-                      >
-                        {log.event_type}
-                      </Ltr>
-
-                      {log.plan_changed && (
-                        <Badge tone="warning">
-                          <RefreshCw className="me-1 inline h-3 w-3" aria-hidden="true" />
-                          תכנון מחדש
-                        </Badge>
-                      )}
-
-                      {isApproved && (
-                        <Badge tone="success">
-                          <ShieldCheck className="me-1 inline h-3 w-3" aria-hidden="true" />
-                          מדיניות: אושר
-                        </Badge>
-                      )}
-
-                      {isBlocked && (
-                        <Badge tone="danger">
-                          <ShieldAlert className="me-1 inline h-3 w-3" aria-hidden="true" />
-                          מדיניות: נחסם
-                        </Badge>
-                      )}
-
-                      {log.tool_name && (
-                        <Badge tone="info">
-                          <Wrench className="me-1 inline h-3 w-3" aria-hidden="true" />
-                          <Ltr mono>{log.tool_name}</Ltr>
-                        </Badge>
-                      )}
-
-                      <span className="text-[11px] text-ink-muted">
-                        · {log.planner_mode === "ollama" ? "Ollama מקומי" : "מצב תכנון מקומי גיבוי"}
-                      </span>
-                    </div>
-
-                    <Ltr mono className="text-[11px] text-ink-faint">
-                      {formatTimeLtr(log.timestamp)}
-                    </Ltr>
-                  </div>
-
-                  {/* Row 2: Primary Decision Headline */}
-                  <p className="mt-2.5 text-[13px] font-semibold leading-snug text-ink-primary">
-                    {log.decision_he}
-                  </p>
-
-                  {/* Row 3: Clean Inline Key-Value Detail (No nested boxes) */}
-                  <dl className="mt-2.5 grid grid-cols-1 gap-x-6 gap-y-2 border-t border-[var(--border-subtle)] pt-2.5 text-xs md:grid-cols-3">
-                    <div>
-                      <dt className="text-[11px] font-medium text-ink-muted">תצפית</dt>
-                      <dd className="mt-0.5 leading-relaxed text-ink-secondary">
-                        {log.observation_he}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-[11px] font-medium text-ink-muted">שיקול דעת</dt>
-                      <dd className="mt-0.5 leading-relaxed text-ink-secondary">
-                        {log.reasoning_he}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-[11px] font-medium text-[#34D399]">תוצאה</dt>
-                      <dd className="mt-0.5 leading-relaxed text-ink-primary">
-                        {log.outcome_he || "—"}
-                      </dd>
-                    </div>
-                  </dl>
-                </article>
-              );
-            })}
+      {/* Main Master-Detail Panel */}
+      <section className="cg-panel">
+        <div className="cg-toolbox">
+          <div className="cg-seg" role="tablist" aria-label="סוג יומן">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "decisions"}
+              className={mode === "decisions" ? "on" : ""}
+              onClick={() => {
+                setMode("decisions");
+                setOutcomeFilter("");
+                setSelectedId(null);
+              }}
+            >
+              החלטות הסוכן
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "audits"}
+              className={mode === "audits" ? "on" : ""}
+              onClick={() => {
+                setMode("audits");
+                setOutcomeFilter("");
+                setSelectedId(null);
+              }}
+            >
+              ביקורת מדיניות
+            </button>
           </div>
-        )
-      ) : (
-        /* Immutable Policy Audit Trail Table */
-        <div className="panel overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-start text-xs">
-              <thead className="border-b border-[var(--border-subtle)] bg-canvas/80 text-[11px] font-medium text-ink-muted">
-                <tr>
-                  <th className="px-4 py-2.5 text-start">שעה</th>
-                  <th className="px-4 py-2.5 text-start">פסיקה</th>
-                  <th className="px-4 py-2.5 text-start">פעולה</th>
-                  <th className="px-4 py-2.5 text-start">עמדה</th>
-                  <th className="px-4 py-2.5 text-start">כלל מדיניות</th>
-                  <th className="px-4 py-2.5 text-start">נימוק בעברית</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border-subtle)]">
-                {filteredAudits.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="p-8 text-center text-ink-muted">
-                      אין רשומות ביקורת מדיניות תואמות.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredAudits.map((a) => (
-                    <tr key={a.id} className="transition-colors hover:bg-elevated">
-                      <td className="px-4 py-2.5">
-                        <Ltr mono className="text-ink-muted">
-                          {formatTimeLtr(a.timestamp)}
-                        </Ltr>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        {a.verdict === "approved" ? (
-                          <Badge tone="success">
-                            <CheckCircle2 className="me-1 inline h-3 w-3" />
-                            אושר
-                          </Badge>
-                        ) : (
-                          <Badge tone="danger">
-                            <ShieldAlert className="me-1 inline h-3 w-3" />
-                            נחסם
-                          </Badge>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <Ltr mono className="text-ink-primary">
-                          {a.action}
-                        </Ltr>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <Ltr mono className="text-[#93C5FD]">
-                          {a.target_node_id || "כללי"}
-                        </Ltr>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <Ltr mono className="text-[11px] text-ink-muted">
-                          {a.rule_name}
-                        </Ltr>
-                      </td>
-                      <td className="px-4 py-2.5 leading-relaxed text-ink-secondary">
-                        {a.reason_he}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+
+          <div className="flex flex-wrap items-center gap-[10px]">
+            <div className="cg-filters" role="group" aria-label="סינון לפי תוצאה">
+              {filterChips.map((chip) => (
+                <button
+                  key={chip.label}
+                  type="button"
+                  className={outcomeFilter === chip.value ? "on" : ""}
+                  onClick={() => setOutcomeFilter(chip.value)}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+
+            <label className="cg-search">
+              <Search className="h-[17px] w-[17px] shrink-0 text-[var(--soft)]" aria-hidden="true" />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="חיפוש ביומן"
+                aria-label="חיפוש ביומן"
+              />
+            </label>
           </div>
         </div>
-      )}
+
+        {activeList.length === 0 ? (
+          <div className="border-t border-[var(--rule)] px-4 py-12 text-center text-[15px] text-[var(--muted)]">
+            {agentLogs.length === 0 && policyAudits.length === 0
+              ? "טרם נרשמו החלטות או בדיקות מדיניות באשכול."
+              : "לא נמצאו אירועים שתואמים לחיפוש או לסינון."}
+          </div>
+        ) : (
+          <div className="cg-logframe">
+            {/* Master List (Start / Right) */}
+            <div className="cg-loglist" role="listbox" aria-label="רשימת אירועים">
+              {mode === "decisions"
+                ? decisionItems.map(({ entry, summary }) => {
+                    const isSel = selectedDecision?.entry.id === entry.id;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isSel}
+                        onClick={() => setSelectedId(entry.id)}
+                        className={`cg-logitem ${isSel ? "selected" : ""}`}
+                      >
+                        <strong className="block text-[15px] font-semibold text-[var(--ink)]">
+                          {renderMixedHebrew(summary.title)}
+                        </strong>
+                        <span className="mt-[6px] flex items-center justify-between gap-2 text-[13px] text-[var(--muted)]">
+                          <span className="cg-status text-[13px]">
+                            <i className={`cg-dot ${summary.outcomeTone}`} aria-hidden="true" />
+                            {summary.outcomeLabel}
+                          </span>
+                          <Ltr>{formatTimeLtr(entry.timestamp)}</Ltr>
+                        </span>
+                      </button>
+                    );
+                  })
+                : auditItems.map(({ entry, summary }) => {
+                    const isSel = selectedAudit?.entry.id === entry.id;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isSel}
+                        onClick={() => setSelectedId(entry.id)}
+                        className={`cg-logitem ${isSel ? "selected" : ""}`}
+                      >
+                        <strong className="block text-[15px] font-semibold text-[var(--ink)]">
+                          {renderMixedHebrew(summary.title)}
+                        </strong>
+                        <span className="mt-[6px] flex items-center justify-between gap-2 text-[13px] text-[var(--muted)]">
+                          <span className="cg-status text-[13px]">
+                            <i className={`cg-dot ${summary.outcomeTone}`} aria-hidden="true" />
+                            {summary.outcomeLabel}
+                          </span>
+                          <Ltr>{formatTimeLtr(entry.timestamp)}</Ltr>
+                        </span>
+                      </button>
+                    );
+                  })}
+            </div>
+
+            {/* Detail Reading Pane (End / Left) */}
+            <article className="cg-logdetail">
+              {mode === "decisions" && selectedDecision && (
+                <>
+                  <h2>{renderMixedHebrew(selectedDecision.summary.title)}</h2>
+                  <div className="flex flex-wrap items-center gap-[9px] text-[14px] text-[var(--muted)]">
+                    <Ltr>{formatTimeLtr(selectedDecision.entry.timestamp)}</Ltr>
+                    <i className="cg-divdot" aria-hidden="true" />
+                    <span
+                      className={
+                        selectedDecision.summary.outcomeTone === "bad"
+                          ? "font-medium text-[var(--bad)]"
+                          : selectedDecision.summary.outcomeTone === "blue"
+                            ? "font-medium text-[var(--accent)]"
+                            : "font-medium text-[var(--good)]"
+                      }
+                    >
+                      {selectedDecision.summary.outcomeLabel === "נחסם"
+                        ? "הפעולה נחסמה על ידי המדיניות"
+                        : selectedDecision.summary.outcomeLabel === "תכנון מחדש"
+                          ? "תכנון מחדש אוטונומי אושר"
+                          : "הפעולה אושרה"}
+                    </span>
+                    {selectedDecision.entry.job_id && (
+                      <>
+                        <i className="cg-divdot" aria-hidden="true" />
+                        <Ltr>{selectedDecision.entry.job_id}</Ltr>
+                      </>
+                    )}
+                  </div>
+
+                  <h3>מה קרה</h3>
+                  <p>{renderMixedHebrew(selectedDecision.entry.observation_he || "—")}</p>
+
+                  <h3>שיקולים</h3>
+                  <p>{renderMixedHebrew(selectedDecision.entry.reasoning_he || "—")}</p>
+
+                  <h3>החלטה ותוצאה</h3>
+                  <p>{renderMixedHebrew(selectedDecision.entry.decision_he || "—")}</p>
+                  {selectedDecision.entry.outcome_he &&
+                    selectedDecision.entry.outcome_he !== selectedDecision.entry.decision_he && (
+                      <p className="mt-2">{renderMixedHebrew(selectedDecision.entry.outcome_he)}</p>
+                    )}
+
+                  <details className="cg-details">
+                    <summary>פרטים טכניים</summary>
+                    <pre className="cg-pre">
+                      {JSON.stringify(
+                        {
+                          id: selectedDecision.entry.id,
+                          event: selectedDecision.entry.event_type,
+                          job_id: selectedDecision.entry.job_id,
+                          tool: selectedDecision.entry.tool_name,
+                          policy_verdict: selectedDecision.entry.policy_verdict,
+                          plan_changed: selectedDecision.entry.plan_changed,
+                          planner_mode: selectedDecision.entry.planner_mode,
+                          timestamp: selectedDecision.entry.timestamp,
+                          tool_args: parseJsonSafe(selectedDecision.entry.tool_args_json),
+                        },
+                        null,
+                        2
+                      )}
+                    </pre>
+                  </details>
+                </>
+              )}
+
+              {mode === "audits" && selectedAudit && (
+                <>
+                  <h2>{renderMixedHebrew(selectedAudit.summary.title)}</h2>
+                  <div className="flex flex-wrap items-center gap-[9px] text-[14px] text-[var(--muted)]">
+                    <Ltr>{formatTimeLtr(selectedAudit.entry.timestamp)}</Ltr>
+                    <i className="cg-divdot" aria-hidden="true" />
+                    <span
+                      className={
+                        selectedAudit.entry.verdict === "approved"
+                          ? "font-medium text-[var(--good)]"
+                          : "font-medium text-[var(--bad)]"
+                      }
+                    >
+                      {selectedAudit.entry.verdict === "approved"
+                        ? "הבקשה אושרה במנוע המדיניות"
+                        : "הבקשה נחסמה במנוע המדיניות"}
+                    </span>
+                  </div>
+
+                  <h3>כלל מדיניות</h3>
+                  <p>
+                    <Ltr className="font-medium text-[var(--ink)]">{selectedAudit.entry.rule_name}</Ltr>
+                  </p>
+
+                  <h3>נימוק ופירוט</h3>
+                  <p>{renderMixedHebrew(selectedAudit.entry.reason_he)}</p>
+
+                  <h3>גורם מפעיל ויעד</h3>
+                  <p>
+                    גורם: <Ltr>{selectedAudit.entry.actor}</Ltr> · פעולה:{" "}
+                    <Ltr>{selectedAudit.entry.action}</Ltr>
+                    {selectedAudit.entry.target_node_id && (
+                      <>
+                        {" "}
+                        · עמדת יעד: <Ltr>{selectedAudit.entry.target_node_id}</Ltr>
+                      </>
+                    )}
+                  </p>
+
+                  <details className="cg-details">
+                    <summary>פרטים טכניים</summary>
+                    <pre className="cg-pre">
+                      {JSON.stringify(
+                        {
+                          id: selectedAudit.entry.id,
+                          actor: selectedAudit.entry.actor,
+                          action: selectedAudit.entry.action,
+                          target_node_id: selectedAudit.entry.target_node_id,
+                          verdict: selectedAudit.entry.verdict,
+                          rule_name: selectedAudit.entry.rule_name,
+                          timestamp: selectedAudit.entry.timestamp,
+                          context: parseJsonSafe(selectedAudit.entry.context_json),
+                        },
+                        null,
+                        2
+                      )}
+                    </pre>
+                  </details>
+                </>
+              )}
+            </article>
+          </div>
+        )}
+      </section>
+
+      {/* Quiet Bottom Disclosure */}
+      <footer className="cg-source">
+        <Info className="h-[15px] w-[15px] shrink-0" aria-hidden="true" />
+        <span>
+          {topologyDisclosureHe ||
+            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני העמדות, ההספק והמעבר למצב שינה מבוססים על סימולציה."}
+        </span>
+      </footer>
     </div>
   );
 };
