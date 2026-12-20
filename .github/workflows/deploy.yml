@@ -115,7 +115,7 @@ jobs:
 
           IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml pull backend ws-01 proxy
           IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml up -d --remove-orphans
-          docker exec cg-proxy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile || docker restart cg-proxy
+          IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml up -d --force-recreate --no-deps proxy
           docker image prune -f
 
           for i in $(seq 1 30); do
