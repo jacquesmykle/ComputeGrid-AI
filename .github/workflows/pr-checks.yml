@@ -54,7 +54,7 @@ jobs:
         env:
           OLLAMA_URL: http://127.0.0.1:11434
           ALLOW_REAL_OS_SLEEP: "false"
-        run: pytest -v
+        run: python -m pytest -v
 
   frontend-checks:
     name: Frontend Lint, Security & Build
