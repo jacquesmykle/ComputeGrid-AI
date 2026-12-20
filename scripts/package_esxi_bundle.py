@@ -17,6 +17,7 @@ DIST_DIR = PROJECT_ROOT / "dist"
 ARCHIVE_PATH = DIST_DIR / "computegrid_esxi_bundle.tar.gz"
 
 INCLUDE_ROOT_FILES = [
+    ".dockerignore",
     ".env.example",
     ".gitignore",
     "Caddyfile",
@@ -24,6 +25,7 @@ INCLUDE_ROOT_FILES = [
     "Dockerfile.agent",
     "Dockerfile.backend",
     "README.md",
+    "docker-compose.prod.yml",
     "docker-compose.yml",
     "pyproject.toml",
 ]

@@ -74,6 +74,11 @@ docker cp cg-proxy:/data/caddy/pki/authorities/local/root.crt ~/computegrid-root
 
 > **Private IP TLS Note (`sslip.io` / `nip.io`):** Because `192.168.2.210` is a private RFC 1918 VPN address, Caddy uses its air-gap-safe `tls internal` Local Root CA to automatically mint TLS 1.3 leaf certificates for `192-168-2-210.sslip.io`, `192.168.2.210.nip.io`, and `192.168.2.210` (persisted in Docker volume `cg_caddy_data`). Importing the public Root CA cert once on a presenter laptop removes all browser certificate warnings.
 
+### Automated CI/CD via GitHub Actions & GHCR (`docker-compose.prod.yml`)
+Every push or merged PR on `main` automatically runs:
+1. **`CI Checks` (`.github/workflows/pr-checks.yml`):** Ruff lint & format, Bandit (`-ll`), `pip-audit`, `pytest`, ESLint (React Hooks + Security), `npm audit`, Vite build, and Trivy (`secret,misconfig`, `HIGH,CRITICAL`).
+2. **`Build, Push & Deploy` (`.github/workflows/deploy.yml`):** Once `CI Checks` succeeds on `main`, builds & pushes `ghcr.io/<owner>/computegrid-backend` and `ghcr.io/<owner>/computegrid-agent` on `ubuntu-latest`, then deploys via the self-hosted GitHub Actions runner on `192.168.2.210` (`docker compose -f docker-compose.prod.yml pull && up -d`) with zero inbound SSH ports exposed.
+
 > **Transparency Note:** Topology A sets `DEPLOYMENT_TOPOLOGY=esxi_docker_single_host` so the dashboard transparently discloses that 10 Docker containers on a single host demonstrate real distributed scheduling, `<1s` preemption, and orchestration—not multiplying physical CPU cores.
 
 ---

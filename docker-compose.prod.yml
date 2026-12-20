@@ -1,0 +1,160 @@
+# ESXi Topology A Production Compose — Pulls Pre-Built GHCR Images
+# Serves React RTL UI + REST API + WebSocket over HTTPS (TCP 443, HTTP 80 -> 443 redirect)
+# via Caddy reverse proxy (cg-proxy) in front of FastAPI (cg-backend, localhost-only :8000).
+# Preserves identical service/container/volume names as docker-compose.yml for zero-downtime cutover.
+
+x-agent-common: &agent-common
+  image: "ghcr.io/${GHCR_OWNER:-jacquesmykle}/computegrid-agent:${IMAGE_TAG:-latest}"
+  depends_on:
+    - backend
+  volumes:
+    - ./models_cache:/app/models_cache:ro
+  environment: &agent-env
+    CONTROLLER_URL: http://backend:8000
+    MODEL_CACHE_DIR: /app/models_cache
+    LAB_NODES_PATH: /app/config/lab_nodes.json
+    ALLOW_REAL_OS_SLEEP: "false"
+    ONNX_INTRA_OP_THREADS: "2"
+  restart: unless-stopped
+
+services:
+  proxy:
+    image: caddy:2.8-alpine
+    container_name: cg-proxy
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      HTTPS_DOMAIN: "${HTTPS_DOMAIN:-192-168-2-210.sslip.io}"
+      HTTPS_ALT_DOMAIN: "${HTTPS_ALT_DOMAIN:-192.168.2.210.nip.io}"
+      VM_LAN_IP: "${VM_LAN_IP:-192.168.2.210}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - cg_caddy_data:/data
+      - cg_caddy_config:/config
+    restart: unless-stopped
+
+  backend:
+    image: "ghcr.io/${GHCR_OWNER:-jacquesmykle}/computegrid-backend:${IMAGE_TAG:-latest}"
+    container_name: cg-backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - ./models_cache:/app/models_cache:ro
+      - cg_sqlite_data:/app/db
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      DATABASE_URL: "sqlite+aiosqlite:////app/db/computegrid.db"
+      OLLAMA_URL: "${DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}"
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen2.5:7b}"
+      OLLAMA_TIMEOUT_SEC: "${OLLAMA_TIMEOUT_SEC:-60.0}"
+      OLLAMA_REPLAN_TIMEOUT_SEC: "${OLLAMA_REPLAN_TIMEOUT_SEC:-15.0}"
+      TARIFF_ILS_PER_KWH: "${TARIFF_ILS_PER_KWH:-0.62}"
+      DEPLOYMENT_TOPOLOGY: "esxi_docker_single_host"
+      ALLOW_REAL_OS_SLEEP: "false"
+    restart: unless-stopped
+
+  ws-01:
+    <<: *agent-common
+    container_name: cg-ws-01
+    cpus: "2.0"
+    mem_limit: 2g
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-01
+
+  ws-02:
+    <<: *agent-common
+    container_name: cg-ws-02
+    cpus: "2.0"
+    mem_limit: 2g
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-02
+
+  ws-03:
+    <<: *agent-common
+    container_name: cg-ws-03
+    cpus: "1.5"
+    mem_limit: 2g
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-03
+
+  ws-04:
+    <<: *agent-common
+    container_name: cg-ws-04
+    cpus: "2.0"
+    mem_limit: 2g
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-04
+
+  ws-05:
+    <<: *agent-common
+    container_name: cg-ws-05
+    cpus: "1.0"
+    mem_limit: 1536m
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-05
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-06:
+    <<: *agent-common
+    container_name: cg-ws-06
+    cpus: "1.0"
+    mem_limit: 1536m
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-06
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-07:
+    <<: *agent-common
+    container_name: cg-ws-07
+    cpus: "1.5"
+    mem_limit: 2g
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-07
+
+  ws-08:
+    <<: *agent-common
+    container_name: cg-ws-08
+    cpus: "1.0"
+    mem_limit: 1536m
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-08
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-09:
+    <<: *agent-common
+    container_name: cg-ws-09
+    cpus: "1.0"
+    mem_limit: 1536m
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-09
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-10:
+    <<: *agent-common
+    container_name: cg-ws-10
+    cpus: "2.0"
+    mem_limit: 2g
+    environment:
+      <<: *agent-env
+      NODE_ID: WS-10
+
+volumes:
+  cg_sqlite_data:
+  cg_caddy_data:
+  cg_caddy_config:

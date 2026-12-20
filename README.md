@@ -53,7 +53,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\stop_native_lab.ps1
    .\.venv\Scripts\python.exe scripts\package_esxi_bundle.py
    ```
 2. Follow [DEPLOY_ESXI_GUIDE.md](DEPLOY_ESXI_GUIDE.md) for:
-   - **Topology A (15-Min Fast-Start):** Single Ubuntu 24.04 VM (`16 vCPU`, `48 GB RAM`) running Docker Compose (`cg-proxy` Caddy HTTPS on `TCP 443` + `cg-backend` + 10 isolated worker containers) + host Ollama (`qwen2.5:7b`), accessible at `https://192-168-2-210.sslip.io` / `https://192.168.2.210.nip.io`.
+   - **Topology A (15-Min Fast-Start):** Single Ubuntu 24.04 VM (`16 vCPU`, `48 GB RAM`) running Docker Compose (`cg-proxy` Caddy HTTPS on `TCP 443` + `cg-backend` + 10 isolated worker containers) + host Ollama (`qwen2.5:7b`), accessible at `https://192-168-2-210.sslip.io` / `https://192.168.2.210.nip.io`, with automated GHCR CI/CD via `.github/workflows/pr-checks.yml` & `.github/workflows/deploy.yml` (`docker-compose.prod.yml`).
    - **Topology B (Multi-VM Showcase):** Separate `cg-controller` VM + 8–10 cloned Ubuntu 24.04 endpoint VMs configured via `scripts/install_endpoint_vm.sh`.
 
 ---
