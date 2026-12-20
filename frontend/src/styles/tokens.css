@@ -1,0 +1,90 @@
+/* ComputeGrid AI — Enterprise Dark Design System Tokens
+ * Derived from UI UX Pro Max (--rtl=full, Minimalism & Swiss Style + Dark Mode OLED, Density 8)
+ * and Impeccable Operate Mode (Linear / Vercel Dashboard / Grafana / Datadog craft floor).
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* Surface Elevation Ladder (Zero decorative gradients) */
+  --bg-canvas: #09090B;
+  --bg-sidebar: #0C0D10;
+  --bg-surface: #111216;
+  --bg-surface-elevated: #17191F;
+  --bg-surface-subtle: #1D2028;
+  --bg-surface-hover: #1B1E26;
+
+  /* Hairline Borders */
+  --border-subtle: rgba(255, 255, 255, 0.068);
+  --border-default: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  /* High-Contrast Typography Ink (>= 4.5:1 AA on #09090B & #111216) */
+  --text-primary: #F4F5F7;
+  --text-secondary: #A6ACB8;
+  --text-muted: #7C8396;
+  --text-faint: #585E6E;
+
+  /* Purposeful Primary Action & Focus Accent */
+  --accent-primary: #3B82F6;
+  --accent-primary-hover: #2563EB;
+  --accent-primary-subtle: rgba(59, 130, 246, 0.12);
+  --accent-primary-border: rgba(59, 130, 246, 0.34);
+
+  /* Mandatory Specification Node Status Palette */
+  --status-processing: #3B82F6;
+  --status-processing-bg: rgba(59, 130, 246, 0.11);
+  --status-processing-border: rgba(59, 130, 246, 0.32);
+
+  --status-available: #10B981;
+  --status-available-bg: rgba(16, 185, 129, 0.11);
+  --status-available-border: rgba(16, 185, 129, 0.32);
+
+  --status-user: #F59E0B;
+  --status-user-bg: rgba(245, 158, 11, 0.11);
+  --status-user-border: rgba(245, 158, 11, 0.34);
+
+  --status-sleep: #64748B;
+  --status-sleep-bg: rgba(100, 116, 139, 0.14);
+  --status-sleep-border: rgba(100, 116, 139, 0.34);
+
+  --status-offline: #EF4444;
+  --status-offline-bg: rgba(239, 68, 68, 0.12);
+  --status-offline-border: rgba(239, 68, 68, 0.36);
+
+  /* Density 8 Spacing Scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Radii & Subtle Elevation */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+  --shadow-dialog: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.08);
+
+  /* Motion */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 150ms;
+  --dur-normal: 200ms;
+
+  /* Focus Ring & Header Offset */
+  --focus-ring: #60A5FA;
+  --header-height: 52px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

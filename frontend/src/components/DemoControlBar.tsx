@@ -2,8 +2,6 @@ import React, { useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
-  ChevronDown,
-  ChevronUp,
   FileBarChart2,
   FlaskConical,
   RotateCcw,
@@ -11,8 +9,11 @@ import {
   Zap,
 } from "lucide-react";
 import type { NodeInfo, PolicySettings } from "../types";
+import { Button } from "./ui/Button";
+import { Ltr } from "./ui/Ltr";
 
 interface DemoControlBarProps {
+  visible: boolean;
   nodes: NodeInfo[];
   policy: PolicySettings;
   onResetLab: () => Promise<any>;
@@ -23,7 +24,12 @@ interface DemoControlBarProps {
   onOpenReport: () => Promise<any>;
 }
 
+/**
+ * Restrained, single-row Judge Demo Command Strip (Linear/Datadog utility aesthetic).
+ * Uses neutral surfaces with subtle semantic accents instead of loud multi-colored borders.
+ */
 export const DemoControlBar: React.FC<DemoControlBarProps> = ({
+  visible,
   nodes,
   policy,
   onResetLab,
@@ -33,8 +39,9 @@ export const DemoControlBar: React.FC<DemoControlBarProps> = ({
   onRunBenchmark,
   onOpenReport,
 }) => {
-  const [expanded, setExpanded] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+
+  if (!visible) return null;
 
   const pickTargetProcessingNode = (preferred: string): string => {
     const pref = nodes.find((n) => n.node_id === preferred && n.status === "processing");
@@ -57,95 +64,91 @@ export const DemoControlBar: React.FC<DemoControlBarProps> = ({
   const powerCapActive = policy.max_cluster_power_watts !== null;
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/95 shadow-lg">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between px-4 py-2.5 text-xs font-semibold text-slate-200 hover:bg-slate-800/40"
-      >
-        <div className="flex items-center gap-2">
-          <FlaskConical className="h-4 w-4 text-blue-400" />
-          <span>סרגל הדגמה מהיר לשופטים (Judge Demo Control Bar)</span>
-          <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-normal text-slate-400">
-            לחיצה אחת להזרקת תרחישי קצה
-          </span>
-        </div>
-        {expanded ? <ChevronUp className="h-4 w-4 text-slate-400" /> : <ChevronDown className="h-4 w-4 text-slate-400" />}
-      </button>
+    <section
+      aria-label="סרגל פקודות הדגמה לשופטים"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-[var(--border-subtle)] bg-surface px-3 py-1.5"
+    >
+      <div className="hidden items-center gap-2 pe-1 text-xs font-medium text-ink-secondary 2xl:flex">
+        <FlaskConical className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+        <span className="whitespace-nowrap">פקדי הדגמה</span>
+      </div>
 
-      {expanded && (
-        <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 px-4 py-3">
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => run("reset", onResetLab)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-slate-700 disabled:opacity-50"
-          >
-            <RotateCcw className="h-3.5 w-3.5 text-emerald-400" />
-            איפוס מעבדה לבסיס (6/3/1)
-          </button>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button
+          variant="subtle"
+          size="xs"
+          loading={busy === "reset"}
+          disabled={busy !== null}
+          onClick={() => run("reset", onResetLab)}
+          icon={<RotateCcw className="h-3.5 w-3.5 text-[#10B981]" />}
+        >
+          איפוס מעבדה לבסיס <Ltr className="text-[11px] text-ink-muted">(6/3/1)</Ltr>
+        </Button>
 
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() =>
-              run("user", () => onSimulateUserReturn(pickTargetProcessingNode("WS-03")))
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
-          >
-            <UserCheck className="h-3.5 w-3.5" />
-            הזרק חזרת משתמש
-          </button>
+        <Button
+          variant="subtle"
+          size="xs"
+          loading={busy === "user"}
+          disabled={busy !== null}
+          onClick={() => run("user", () => onSimulateUserReturn(pickTargetProcessingNode("WS-03")))}
+          icon={<UserCheck className="h-3.5 w-3.5 text-[#F59E0B]" />}
+        >
+          הזרק חזרת משתמש
+        </Button>
 
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() =>
-              run("offline", () => onSimulateNodeOffline(pickTargetProcessingNode("WS-04")))
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-200 transition hover:bg-red-500/25 disabled:opacity-50"
-          >
-            <AlertTriangle className="h-3.5 w-3.5" />
-            הזרק נפילת עמדה
-          </button>
+        <Button
+          variant="subtle"
+          size="xs"
+          loading={busy === "offline"}
+          disabled={busy !== null}
+          onClick={() => run("offline", () => onSimulateNodeOffline(pickTargetProcessingNode("WS-04")))}
+          icon={<AlertTriangle className="h-3.5 w-3.5 text-[#EF4444]" />}
+        >
+          הזרק נפילת עמדה
+        </Button>
 
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => run("cap", () => onTogglePowerCap(powerCapActive ? null : 320))}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
-              powerCapActive
-                ? "border-purple-400 bg-purple-600/30 text-purple-100"
-                : "border-purple-500/40 bg-purple-500/15 text-purple-200 hover:bg-purple-500/25"
-            }`}
-          >
-            <Zap className="h-3.5 w-3.5" />
-            {powerCapActive
-              ? `בטל מגבלת הספק (${Math.round(policy.max_cluster_power_watts!)}W)`
-              : "הפעל מגבלת הספק פתאומית (320W)"}
-          </button>
+        <Button
+          variant={powerCapActive ? "secondary" : "subtle"}
+          size="xs"
+          loading={busy === "cap"}
+          disabled={busy !== null}
+          onClick={() => run("cap", () => onTogglePowerCap(powerCapActive ? null : 320))}
+          icon={<Zap className={`h-3.5 w-3.5 ${powerCapActive ? "text-[#F59E0B]" : "text-ink-muted"}`} />}
+          className={powerCapActive ? "border-[rgba(245,158,11,0.45)] text-[#FCD34D]" : ""}
+        >
+          {powerCapActive ? (
+            <>
+              בטל מגבלת הספק (<Ltr>{Math.round(policy.max_cluster_power_watts!)}W</Ltr>)
+            </>
+          ) : (
+            <>
+              מגבלת הספק פתאומית (<Ltr>320W</Ltr>)
+            </>
+          )}
+        </Button>
 
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => run("bench", onRunBenchmark)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
-          >
-            <BarChart3 className="h-3.5 w-3.5" />
-            הרץ השוואת 3 מצבים
-          </button>
+        <Button
+          variant="subtle"
+          size="xs"
+          loading={busy === "bench"}
+          disabled={busy !== null}
+          onClick={() => run("bench", onRunBenchmark)}
+          icon={<BarChart3 className="h-3.5 w-3.5 text-[#3B82F6]" />}
+        >
+          הרץ השוואת 3 מצבים
+        </Button>
 
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => run("report", onOpenReport)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
-          >
-            <FileBarChart2 className="h-3.5 w-3.5" />
-            הצג דוח מסכם
-          </button>
-        </div>
-      )}
-    </div>
+        <Button
+          variant="secondary"
+          size="xs"
+          loading={busy === "report"}
+          disabled={busy !== null}
+          onClick={() => run("report", onOpenReport)}
+          icon={<FileBarChart2 className="h-3.5 w-3.5 text-ink-primary" />}
+        >
+          הצג דוח מסכם
+        </Button>
+      </div>
+    </section>
   );
 };

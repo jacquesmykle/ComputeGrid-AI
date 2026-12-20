@@ -2,6 +2,7 @@
 @import "@fontsource/heebo/500.css";
 @import "@fontsource/heebo/600.css";
 @import "@fontsource/heebo/700.css";
+@import "./styles/tokens.css";
 
 @tailwind base;
 @tailwind components;
@@ -10,22 +11,133 @@
 @layer base {
   html {
     font-family: "Heebo", system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    scroll-padding-top: calc(var(--header-height) + 16px);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
 
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    caret-color: var(--accent-primary);
+    overflow-x: hidden;
+  }
+
+  ::selection {
+    background-color: rgba(59, 130, 246, 0.28);
+    color: #ffffff;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+
+  /* Subtle dark scrollbars aligned with obsidian palette */
   ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
   }
   ::-webkit-scrollbar-track {
-    background: #0f172a;
+    background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: #334155;
-    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #475569;
+    background: rgba(255, 255, 255, 0.24);
   }
+}
+
+@layer utilities {
+  .ltr-isolate {
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+  .panel {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+  }
+  .panel-elevated {
+    background-color: var(--bg-surface-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+  }
+}
+
+/* Custom thin range sliders for Enterprise Scale Simulator */
+input[type="range"].cg-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-surface-subtle);
+  outline: none;
+}
+
+input[type="range"].cg-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--text-primary);
+  border: 2px solid var(--bg-canvas);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
+  cursor: pointer;
+  transition: transform 140ms var(--ease-out-expo), background-color 140ms ease;
+}
+
+input[type="range"].cg-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.14);
+  background: var(--accent-primary);
+}
+
+input[type="range"].cg-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--text-primary);
+  border: 2px solid var(--bg-canvas);
+  cursor: pointer;
+}
+
+@keyframes cg-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cg-drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-cg-fade {
+  animation: cg-fade-in 180ms var(--ease-out-expo) both;
+}
+
+.animate-cg-drawer {
+  animation: cg-drawer-in 200ms var(--ease-out-expo) both;
 }
 
 @media print {
@@ -39,9 +151,11 @@
   #final-report-printable {
     position: fixed;
     inset: 0;
-    background: #0f172a !important;
-    color: #f8fafc !important;
+    background: #09090b !important;
+    color: #f4f5f7 !important;
     overflow: visible !important;
     max-height: none !important;
+    border: none !important;
+    box-shadow: none !important;
   }
 }

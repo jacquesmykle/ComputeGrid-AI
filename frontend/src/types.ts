@@ -295,7 +295,11 @@ export const DEMO_DEFAULT_GOAL =
 export function formatTimeLtr(iso?: string | null): string {
   if (!iso) return "--:--:--";
   try {
-    const d = new Date(iso);
+    // Normalize naive UTC timestamps from SQLite so every panel renders consistent local clock time
+    const hasZone = /([Zz]|[+-]\d{2}:\d{2})$/.test(iso);
+    const normalized = hasZone ? iso : `${iso}Z`;
+    const d = new Date(normalized);
+    if (Number.isNaN(d.getTime())) return iso.slice(11, 19);
     return d.toLocaleTimeString("en-GB", { hour12: false });
   } catch {
     return iso.slice(11, 19);

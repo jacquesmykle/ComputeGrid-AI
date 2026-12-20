@@ -17,6 +17,7 @@ import type {
 export interface ClusterState {
   connected: boolean;
   loading: boolean;
+  error: string | null;
   deploymentTopology: string;
   topologyDisclosureHe: string;
   planner: PlannerStatus;
@@ -65,6 +66,7 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 export function useClusterSocket() {
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [deploymentTopology, setDeploymentTopology] = useState("local_native");
   const [topologyDisclosureHe, setTopologyDisclosureHe] = useState("");
   const [planner, setPlanner] = useState<PlannerStatus>(DEFAULT_PLANNER);
@@ -86,7 +88,7 @@ export function useClusterSocket() {
     setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 5000);
+    }, 5200);
   }, []);
 
   const dismissToast = useCallback((id: number) => {
@@ -96,6 +98,7 @@ export function useClusterSocket() {
   const refreshState = useCallback(async () => {
     try {
       const data = await apiJson<any>("/api/state");
+      setError(null);
       setDeploymentTopology(data.deployment_topology || "local_native");
       setTopologyDisclosureHe(data.topology_disclosure_he || "");
       if (data.planner) setPlanner(data.planner);
@@ -106,8 +109,8 @@ export function useClusterSocket() {
       setPolicyAudits(data.policy_audits || []);
       setEnergySnapshots(data.energy_snapshots || []);
       if (data.latest_benchmark) setLatestBenchmark(data.latest_benchmark);
-    } catch (err) {
-      console.error("Failed to fetch initial state:", err);
+    } catch {
+      setError("לא ניתן להתחבר לשרת הבקרה. ודא שהמערכת פעילה ונסה שוב.");
     } finally {
       setLoading(false);
     }
@@ -129,6 +132,7 @@ export function useClusterSocket() {
 
       ws.onopen = () => {
         setConnected(true);
+        setError(null);
         refreshState();
         pingTimer = window.setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
@@ -205,99 +209,137 @@ export function useClusterSocket() {
     };
   }, [refreshState, pushToast]);
 
-  // Actions
   const submitGoal = useCallback(
     async (goalTextHe: string, opts?: { docCount?: number; deadlineSec?: number; powerCapWatts?: number | null }) => {
-      const res = await apiJson<any>("/api/agent/goal", {
-        method: "POST",
-        body: JSON.stringify({
-          goal_text_he: goalTextHe,
-          doc_count: opts?.docCount,
-          deadline_sec: opts?.deadlineSec,
-          power_cap_watts: opts?.powerCapWatts ?? undefined,
-        }),
-      });
-      if (!res.ok) {
-        pushToast("error", res.reason_he || "הפעולה נחסמה על ידי מנוע המדיניות");
-      } else {
-        pushToast("success", `הסוכן תכנן ושיגר משימה (${res.job?.id || ""}) על ${res.job?.assigned_node_ids?.length || 0} עמדות`);
+      try {
+        const res = await apiJson<any>("/api/agent/goal", {
+          method: "POST",
+          body: JSON.stringify({
+            goal_text_he: goalTextHe,
+            doc_count: opts?.docCount,
+            deadline_sec: opts?.deadlineSec,
+            power_cap_watts: opts?.powerCapWatts ?? undefined,
+          }),
+        });
+        if (!res.ok) {
+          pushToast("error", res.reason_he || "הפעולה נחסמה על ידי מנוע המדיניות");
+        } else {
+          pushToast(
+            "success",
+            `הסוכן תכנן ושיגר משימה (${res.job?.id || ""}) על ${res.job?.assigned_node_ids?.length || 0} עמדות`
+          );
+        }
+        return res;
+      } catch {
+        pushToast("error", "שגיאת תקשורת בעת שיגור המטרה. בדוק את חיבור השרת ונסה שוב.");
+        return { ok: false };
       }
-      return res;
     },
     [pushToast]
   );
 
   const resetLab = useCallback(async () => {
-    const res = await apiJson<any>("/api/nodes/reset-lab", { method: "POST" });
-    setReportModalOpen(false);
-    await refreshState();
-    pushToast("info", res.message_he || "המעבדה אופסה למצב הבסיס (6/3/1)");
+    try {
+      const res = await apiJson<any>("/api/nodes/reset-lab", { method: "POST" });
+      setReportModalOpen(false);
+      await refreshState();
+      pushToast("info", res.message_he || "המעבדה אופסה למצב הבסיס (6/3/1)");
+    } catch {
+      pushToast("error", "איפוס המעבדה נכשל. בדוק חיבור לשרת.");
+    }
   }, [refreshState, pushToast]);
 
   const simulateUserReturn = useCallback(
     async (nodeId: string) => {
-      const res = await apiJson<any>(`/api/nodes/${nodeId}/simulate/user-return`, { method: "POST" });
-      pushToast(
-        "warning",
-        `משתמש חזר לעמדה ${nodeId} — העיבוד הופסק תוך ${Math.round(res.preemption_latency_ms || 0)}ms והמקטע הוחזר לתור!`
-      );
-      return res;
+      try {
+        const res = await apiJson<any>(`/api/nodes/${nodeId}/simulate/user-return`, { method: "POST" });
+        pushToast(
+          "warning",
+          `משתמש חזר לעמדה ${nodeId} — העיבוד הופסק תוך ${Math.round(res.preemption_latency_ms || 0)}ms והמקטע הוחזר לתור.`
+        );
+        return res;
+      } catch {
+        pushToast("error", `הזרקת חזרת משתמש ב-${nodeId} נכשלה.`);
+      }
     },
     [pushToast]
   );
 
   const simulateNodeOffline = useCallback(
     async (nodeId: string) => {
-      const res = await apiJson<any>(`/api/nodes/${nodeId}/simulate/offline`, { method: "POST" });
-      pushToast("error", `הוזרקה נפילת עמדה ב-${nodeId} — הסוכן מתכנן מחדש ומקצה מקטעים מחדש.`);
-      return res;
+      try {
+        const res = await apiJson<any>(`/api/nodes/${nodeId}/simulate/offline`, { method: "POST" });
+        pushToast("error", `הוזרקה נפילת עמדה ב-${nodeId} — הסוכן מתכנן מחדש ומקצה מקטעים מחדש.`);
+        return res;
+      } catch {
+        pushToast("error", `הזרקת נפילת עמדה ב-${nodeId} נכשלה.`);
+      }
     },
     [pushToast]
   );
 
   const setNodePower = useCallback(
     async (nodeId: string, targetState: "sleep" | "wake" | "available", reason?: string) => {
-      const res = await apiJson<any>(`/api/nodes/${nodeId}/power`, {
-        method: "POST",
-        body: JSON.stringify({
-          target_state: targetState,
-          reason: reason || (targetState === "sleep" ? "העברה ידנית לשינה מלוח הבקרה" : "הערה ידנית מלוח הבקרה"),
-        }),
-      });
-      if (!res.ok) {
-        pushToast("error", res.reason_he || `מנוע המדיניות חסם את הפעולה על ${nodeId}`);
-      } else {
-        pushToast("info", targetState === "sleep" ? `${nodeId} הועברה למצב שינה [סימולציה]` : `${nodeId} הוערה וזמינה לעיבוד`);
+      try {
+        const res = await apiJson<any>(`/api/nodes/${nodeId}/power`, {
+          method: "POST",
+          body: JSON.stringify({
+            target_state: targetState,
+            reason:
+              reason ||
+              (targetState === "sleep" ? "העברה ידנית לשינה מלוח הבקרה" : "הערה ידנית מלוח הבקרה"),
+          }),
+        });
+        if (!res.ok) {
+          pushToast("error", res.reason_he || `מנוע המדיניות חסם את הפעולה על ${nodeId}`);
+        } else {
+          pushToast(
+            "info",
+            targetState === "sleep"
+              ? `${nodeId} הועברה למצב שינה [סימולציה]`
+              : `${nodeId} הוערה וזמינה לעיבוד`
+          );
+        }
+        return res;
+      } catch {
+        pushToast("error", `שינוי מצב חשמל בעמדה ${nodeId} נכשל.`);
       }
-      return res;
     },
     [pushToast]
   );
 
   const setNodeAvailable = useCallback(
     async (nodeId: string) => {
-      await apiJson<any>(`/api/nodes/${nodeId}/simulate/available`, { method: "POST" });
-      pushToast("success", `העמדה ${nodeId} הוחזרה למצב זמין לעיבוד`);
+      try {
+        await apiJson<any>(`/api/nodes/${nodeId}/simulate/available`, { method: "POST" });
+        pushToast("success", `העמדה ${nodeId} הוחזרה למצב זמין לעיבוד`);
+      } catch {
+        pushToast("error", `החזרת העמדה ${nodeId} לזמינות נכשלה.`);
+      }
     },
     [pushToast]
   );
 
   const toggleKillSwitch = useCallback(
     async (active: boolean) => {
-      const res = await apiJson<any>("/api/policy/kill-switch", {
-        method: "POST",
-        body: JSON.stringify({
-          active,
-          reason: active ? "הפעלת השבתת חירום מלוח הבקרה" : "שחרור השבתת חירום מלוח הבקרה",
-        }),
-      });
-      pushToast(
-        active ? "error" : "success",
-        active
-          ? `הופעלה השבתת חירום! בוטלו ${res.cancelled_jobs} משימות פעילות ונחסמו כל פעולות הסוכן.`
-          : "השבתת החירום בוטלה — המערכת כשירה להפעלה."
-      );
-      return res;
+      try {
+        const res = await apiJson<any>("/api/policy/kill-switch", {
+          method: "POST",
+          body: JSON.stringify({
+            active,
+            reason: active ? "הפעלת השבתת חירום מלוח הבקרה" : "שחרור השבתת חירום מלוח הבקרה",
+          }),
+        });
+        pushToast(
+          active ? "error" : "success",
+          active
+            ? `הופעלה השבתת חירום — בוטלו ${res.cancelled_jobs} משימות פעילות ונחסמו כל פעולות הסוכן.`
+            : "השבתת החירום בוטלה — המערכת כשירה להפעלה."
+        );
+        return res;
+      } catch {
+        pushToast("error", "עדכון מתג השבתת החירום נכשל.");
+      }
     },
     [pushToast]
   );
@@ -309,56 +351,77 @@ export function useClusterSocket() {
       tariff_ils_per_kwh?: number;
       max_cpu_percent?: number;
     }) => {
-      const res = await apiJson<PolicySettings>("/api/policy/settings", {
-        method: "PUT",
-        body: JSON.stringify(patch),
-      });
-      setPolicy(res);
-      if (patch.clear_power_cap) {
-        pushToast("info", "מגבלת ההספק האשכולית הוסרה.");
-      } else if (patch.max_cluster_power_watts) {
-        pushToast("warning", `הופעלה מגבלת הספק פתאומית של ${patch.max_cluster_power_watts}W — הסוכן מתכנן מחדש!`);
-      } else if (patch.tariff_ils_per_kwh) {
-        pushToast("info", `תעריף החשמל עודכן ל-₪${patch.tariff_ils_per_kwh.toFixed(2)} לקוט"ש.`);
+      try {
+        const res = await apiJson<PolicySettings>("/api/policy/settings", {
+          method: "PUT",
+          body: JSON.stringify(patch),
+        });
+        setPolicy(res);
+        if (patch.clear_power_cap) {
+          pushToast("info", "מגבלת ההספק האשכולית הוסרה.");
+        } else if (patch.max_cluster_power_watts) {
+          pushToast(
+            "warning",
+            `הופעלה מגבלת הספק פתאומית של ${patch.max_cluster_power_watts}W — הסוכן מתכנן מחדש.`
+          );
+        } else if (patch.tariff_ils_per_kwh) {
+          pushToast("info", `תעריף החשמל עודכן ל-₪${patch.tariff_ils_per_kwh.toFixed(2)} לקוט"ש.`);
+        }
+        return res;
+      } catch {
+        pushToast("error", "עדכון הגדרות המדיניות נכשל.");
       }
-      return res;
     },
     [pushToast]
   );
 
   const updateJobPriority = useCallback(
     async (jobId: string, priority: JobInfo["priority"]) => {
-      await apiJson<any>(`/api/jobs/${jobId}/priority`, {
-        method: "PATCH",
-        body: JSON.stringify({ priority }),
-      });
-      pushToast("info", `עדיפות המשימה ${jobId} עודכנה ל-${priority}`);
+      try {
+        await apiJson<any>(`/api/jobs/${jobId}/priority`, {
+          method: "PATCH",
+          body: JSON.stringify({ priority }),
+        });
+        pushToast("info", `עדיפות המשימה ${jobId} עודכנה.`);
+      } catch {
+        pushToast("error", `עדכון עדיפות למשימה ${jobId} נכשל.`);
+      }
     },
     [pushToast]
   );
 
   const runBenchmark = useCallback(
     async (docCount = 500, deadlineSec = 90) => {
-      const res = await apiJson<BenchmarkResponse>("/api/jobs/benchmark", {
-        method: "POST",
-        body: JSON.stringify({ doc_count: docCount, deadline_sec: deadlineSec }),
-      });
-      setLatestBenchmark(res);
-      pushToast("success", "הושלמה השוואת 3 מצבים (ללא ניהול / חוקים קבועים / סוכן AI אוטונומי)");
-      return res;
+      try {
+        const res = await apiJson<BenchmarkResponse>("/api/jobs/benchmark", {
+          method: "POST",
+          body: JSON.stringify({ doc_count: docCount, deadline_sec: deadlineSec }),
+        });
+        setLatestBenchmark(res);
+        pushToast("success", "הושלמה השוואת 3 מצבים (ללא ניהול / חוקים קבועים / סוכן AI אוטונומי)");
+        return res;
+      } catch {
+        pushToast("error", "הרצת השוואת 3 המצבים נכשלה.");
+      }
     },
     [pushToast]
   );
 
   const openFinalReport = useCallback(
     async (jobId?: string) => {
-      const url = jobId ? `/api/agent/report?job_id=${encodeURIComponent(jobId)}` : "/api/agent/report";
-      const report = await apiJson<FinalEfficiencyReport>(url);
-      setFinalReport(report);
-      setReportModalOpen(true);
-      return report;
+      try {
+        const url = jobId
+          ? `/api/agent/report?job_id=${encodeURIComponent(jobId)}`
+          : "/api/agent/report";
+        const report = await apiJson<FinalEfficiencyReport>(url);
+        setFinalReport(report);
+        setReportModalOpen(true);
+        return report;
+      } catch {
+        pushToast("error", "טעינת הדוח המסכם נכשלה.");
+      }
     },
-    []
+    [pushToast]
   );
 
   const fetchNodeDetail = useCallback(async (nodeId: string) => {
@@ -376,6 +439,7 @@ export function useClusterSocket() {
     state: {
       connected,
       loading,
+      error,
       deploymentTopology,
       topologyDisclosureHe,
       planner,

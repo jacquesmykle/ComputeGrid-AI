@@ -1,11 +1,14 @@
 import React, { useState } from "react";
 import {
   Activity,
+  ArrowLeft,
   Brain,
   Cpu,
   FileText,
   Gauge,
+  Info,
   Play,
+  Shield,
   ShieldAlert,
   Sparkles,
   Zap,
@@ -18,8 +21,14 @@ import {
   type EnergySnapshot,
   type JobInfo,
   type NodeInfo,
+  type PlannerStatus,
   type PolicySettings,
 } from "../types";
+import type { NavTab } from "../App";
+import { Badge } from "./ui/Badge";
+import { Button } from "./ui/Button";
+import { EmptyState } from "./ui/EmptyState";
+import { Ltr } from "./ui/Ltr";
 
 interface KpiOverviewProps {
   nodes: NodeInfo[];
@@ -27,12 +36,14 @@ interface KpiOverviewProps {
   agentLogs: AgentLogEntry[];
   energySnapshots: EnergySnapshot[];
   policy: PolicySettings;
+  planner: PlannerStatus;
+  topologyDisclosureHe: string;
   onSubmitGoal: (
     goalTextHe: string,
     opts?: { docCount?: number; deadlineSec?: number; powerCapWatts?: number | null }
   ) => Promise<any>;
   onSelectNode: (nodeId: string) => void;
-  onNavigateTab: (tab: "overview" | "nodes" | "jobs" | "energy" | "logs") => void;
+  onNavigateTab: (tab: NavTab) => void;
 }
 
 export const KpiOverview: React.FC<KpiOverviewProps> = ({
@@ -41,6 +52,8 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
   agentLogs,
   energySnapshots,
   policy,
+  planner,
+  topologyDisclosureHe,
   onSubmitGoal,
   onSelectNode,
   onNavigateTab,
@@ -70,8 +83,7 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
   const baselineWatts =
     latestSnap?.baseline_watts ??
     nodes.reduce(
-      (acc, n) =>
-        acc + (n.status === "offline" ? 0 : Math.max(n.idle_watts, n.estimated_watts)),
+      (acc, n) => acc + (n.status === "offline" ? 0 : Math.max(n.idle_watts, n.estimated_watts)),
       0
     );
   const savedWattsNow = Math.max(0, baselineWatts - liveWatts);
@@ -94,155 +106,165 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Top KPI Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {/* Cluster Nodes KPI */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">עמדות באשכול (חי)</span>
-            <Activity className="h-4 w-4 text-emerald-400" />
+    <div className="space-y-4">
+      {/* Unified Hairline-Divided Metric Strip (Vercel / Datadog craft) */}
+      <section
+        aria-label="מדדי אשכול בזמן אמת"
+        className="panel grid grid-cols-1 divide-y divide-[var(--border-subtle)] sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x lg:divide-x-reverse"
+      >
+        {/* 1. Cluster Nodes */}
+        <div className="p-4">
+          <div className="flex items-center justify-between text-xs text-ink-secondary">
+            <span>עמדות באשכול</span>
+            <Activity className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-slate-50" dir="ltr">
+            <Ltr mono className="text-2xl font-semibold tracking-tight text-ink-primary">
               {onlineNodes.length}/{nodes.length}
-            </span>
-            <span className="text-xs text-slate-400">מחוברות</span>
+            </Ltr>
+            <span className="text-xs text-ink-muted">מחוברות</span>
           </div>
-          <div className="mt-3 flex flex-wrap gap-1.5 text-[11px]">
-            <span className="inline-flex items-center gap-1 rounded bg-[#3B82F6]/15 px-1.5 py-0.5 text-[#60A5FA]">
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-ink-secondary">
+            <span className="inline-flex items-center gap-1">
               <span className="h-1.5 w-1.5 rounded-full bg-[#3B82F6]" />
-              {processingCount} עיבוד
+              <Ltr mono>{processingCount}</Ltr> עיבוד
             </span>
-            <span className="inline-flex items-center gap-1 rounded bg-[#10B981]/15 px-1.5 py-0.5 text-[#34D399]">
+            <span className="inline-flex items-center gap-1">
               <span className="h-1.5 w-1.5 rounded-full bg-[#10B981]" />
-              {availableCount} זמינות
+              <Ltr mono>{availableCount}</Ltr> זמינות
             </span>
-            <span className="inline-flex items-center gap-1 rounded bg-[#F59E0B]/15 px-1.5 py-0.5 text-[#FBBF24]">
+            <span className="inline-flex items-center gap-1">
               <span className="h-1.5 w-1.5 rounded-full bg-[#F59E0B]" />
-              {userActiveCount} משתמש
+              <Ltr mono>{userActiveCount}</Ltr> משתמש
             </span>
-            <span className="inline-flex items-center gap-1 rounded bg-[#64748B]/20 px-1.5 py-0.5 text-[#94A3B8]">
+            <span className="inline-flex items-center gap-1">
               <span className="h-1.5 w-1.5 rounded-full bg-[#64748B]" />
-              {sleepCount} שינה
+              <Ltr mono>{sleepCount}</Ltr> שינה
             </span>
             {offlineCount > 0 && (
-              <span className="inline-flex items-center gap-1 rounded bg-[#EF4444]/15 px-1.5 py-0.5 text-[#F87171]">
+              <span className="inline-flex items-center gap-1 text-[#FCA5A5]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#EF4444]" />
-                {offlineCount} תקלה
+                <Ltr mono>{offlineCount}</Ltr> תקלה
               </span>
             )}
           </div>
         </div>
 
-        {/* Free Compute Capacity KPI */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">כוח מחשוב פנוי / בשימוש AI</span>
-            <Cpu className="h-4 w-4 text-blue-400" />
+        {/* 2. Compute Capacity */}
+        <div className="p-4">
+          <div className="flex items-center justify-between text-xs text-ink-secondary">
+            <span>כוח מחשוב זמין / פעיל</span>
+            <Cpu className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-slate-50" dir="ltr">
+            <Ltr mono className="text-2xl font-semibold tracking-tight text-ink-primary">
               {freeCpuCores}
-            </span>
-            <span className="text-xs text-slate-400">ליבות CPU זמינות</span>
+            </Ltr>
+            <span className="text-xs text-ink-muted">ליבות CPU זמינות</span>
           </div>
-          <div className="mt-3 flex items-center justify-between text-xs text-slate-400">
-            <span>פרופילי GPU זמינים:</span>
-            <span className="font-semibold text-blue-300" dir="ltr">
-              {availableGpus} (סימולציה)
+          <div className="mt-2.5 flex items-center justify-between text-[11px] text-ink-muted">
+            <span>פרופילי GPU זמינים</span>
+            <span className="text-ink-secondary">
+              <Ltr mono>{availableGpus}</Ltr> (סימולציה)
             </span>
           </div>
         </div>
 
-        {/* Processed Documents KPI */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">מסמכי Embeddings אמיתיים</span>
-            <FileText className="h-4 w-4 text-indigo-400" />
+        {/* 3. Real ONNX Embeddings */}
+        <div className="p-4">
+          <div className="flex items-center justify-between text-xs text-ink-secondary">
+            <span>מסמכי Embeddings (ONNX)</span>
+            <FileText className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-slate-50" dir="ltr">
+            <Ltr mono className="text-2xl font-semibold tracking-tight text-ink-primary">
               {activeJob ? `${activeJob.completed_docs}/${activeJob.total_docs}` : totalCompletedDocs}
-            </span>
-            <span className="text-xs text-slate-400">מסמכים</span>
+            </Ltr>
+            <span className="text-xs text-ink-muted">מסמכים</span>
           </div>
-          <div className="mt-3 flex items-center justify-between text-xs text-slate-400">
-            <span>מודל ONNX מקומי:</span>
-            <span className="font-mono text-[11px] text-indigo-300" dir="ltr">
+          <div className="mt-2.5 flex items-center justify-between text-[11px] text-ink-muted">
+            <span>מודל מקומי</span>
+            <Ltr mono className="text-ink-secondary">
               multilingual-e5-small
-            </span>
+            </Ltr>
           </div>
         </div>
 
-        {/* Live Power & Savings KPI */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">הספק אשכול חי וחיסכון</span>
-            <Zap className="h-4 w-4 text-amber-400" />
+        {/* 4. Power & Savings */}
+        <div className="p-4">
+          <div className="flex items-center justify-between text-xs text-ink-secondary">
+            <span>הספק אשכול וחיסכון</span>
+            <Zap className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-slate-50" dir="ltr">
+            <Ltr mono className="text-2xl font-semibold tracking-tight text-ink-primary">
               {Math.round(liveWatts)}W
-            </span>
-            <span className="text-xs text-emerald-400" dir="ltr">
-              (-{Math.round(savedWattsNow)}W)
-            </span>
+            </Ltr>
+            <Ltr mono className="text-xs font-medium text-[#34D399]">
+              -{Math.round(savedWattsNow)}W
+            </Ltr>
           </div>
-          <div className="mt-3 flex items-center justify-between text-xs text-slate-400">
+          <div className="mt-2.5 flex items-center justify-between text-[11px] text-ink-muted">
             <span>
-              {policy.max_cluster_power_watts
-                ? `מגבלת הספק פעילה: ${Math.round(policy.max_cluster_power_watts)}W`
-                : `חיסכון משוער (₪${policy.tariff_ils_per_kwh.toFixed(2)}/kWh)`}
+              {policy.max_cluster_power_watts ? (
+                <>
+                  מגבלה פעילה: <Ltr mono>{Math.round(policy.max_cluster_power_watts)}W</Ltr>
+                </>
+              ) : (
+                <>
+                  תעריף <Ltr mono>₪{policy.tariff_ils_per_kwh.toFixed(2)}/kWh</Ltr>
+                </>
+              )}
             </span>
-            <span className="font-semibold text-emerald-300" dir="ltr">
+            <Ltr mono className="font-medium text-[#34D399]">
               ₪{totalSavingsIls.toFixed(4)}
-            </span>
+            </Ltr>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* Hebrew Natural Language Goal Input Card */}
-      <div className="rounded-xl border border-slate-800 bg-gradient-to-l from-slate-900 via-slate-900 to-blue-950/30 p-5 shadow-md">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* Linear-Style Hebrew Goal Command Composer */}
+      <section aria-label="הזנת מטרה אסטרטגית לסוכן" className="panel overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-500/15 text-blue-400">
-              <Brain className="h-5 w-5" />
-            </div>
-            <div>
-              <h2 className="text-base font-semibold text-slate-50">
-                הזנת מטרה אסטרטגית בשפה טבעית (עברית)
-              </h2>
-              <p className="text-xs text-slate-400">
-                סוכן ה-AI מנתח את האשכול, מתכנן הקצאה יעילה אנרגטית (docs/Wh), מאמת מול מנוע המדיניות ומתכנן מחדש בשיבושים.
-              </p>
-            </div>
+            <Brain className="h-4 w-4 text-[#3B82F6]" aria-hidden="true" />
+            <h2 className="text-[13px] font-semibold text-ink-primary">
+              הזנת מטרה אסטרטגית בשפה טבעית (עברית)
+            </h2>
+            <Badge tone={planner.ollama_available ? "info" : "neutral"}>
+              {planner.active_label_he}
+            </Badge>
           </div>
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="xs"
+            icon={<Sparkles className="h-3.5 w-3.5 text-[#3B82F6]" />}
             onClick={() => {
               setGoalText(DEMO_DEFAULT_GOAL);
               setDeadlineSec(90);
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300 transition hover:bg-blue-500/20"
           >
-            <Sparkles className="h-3.5 w-3.5" />
             טען תרחיש הדגמה (500 מסמכים)
-          </button>
+          </Button>
         </div>
 
-        <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+        <form onSubmit={handleSubmit} className="p-4">
+          <label htmlFor="goal-input" className="sr-only">
+            תיאור מטרת העיבוד בעברית
+          </label>
           <textarea
+            id="goal-input"
             rows={2}
             value={goalText}
             onChange={(e) => setGoalText(e.target.value)}
-            placeholder="תאר מטרת עיבוד ויעד חיסכון בעברית..."
-            className="w-full rounded-lg border border-slate-700 bg-slate-950/90 p-3 text-sm text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            placeholder="תאר את מטרת העיבוד, זמן היעד ואילוצי האנרגיה בעברית..."
+            className="w-full resize-none rounded-[8px] border border-[var(--border-default)] bg-canvas px-3.5 py-2.5 text-[13px] leading-relaxed text-ink-primary placeholder-ink-faint transition-colors focus:border-[#3B82F6] focus:outline-none"
           />
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
-              <label className="flex items-center gap-2">
-                <Gauge className="h-4 w-4 text-slate-400" />
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-ink-secondary">
+              <label className="inline-flex items-center gap-2">
+                <Gauge className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
                 <span>יעד SLA (שניות):</span>
                 <input
                   type="number"
@@ -250,105 +272,133 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
                   max={600}
                   value={deadlineSec}
                   onChange={(e) => setDeadlineSec(Number(e.target.value) || 90)}
-                  className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center text-xs text-slate-100"
+                  className="h-7 w-20 rounded-[6px] border border-[var(--border-default)] bg-canvas px-2 text-center font-mono text-xs text-ink-primary tabular focus:border-[#3B82F6] focus:outline-none"
                   dir="ltr"
                 />
               </label>
+
               {policy.kill_switch_active && (
-                <span className="inline-flex items-center gap-1 rounded bg-red-500/15 px-2.5 py-1 text-xs font-medium text-red-300">
-                  <ShieldAlert className="h-3.5 w-3.5" />
-                  מתג השבתת חירום פעיל — יש לבטלו לפני שיגור משימה
-                </span>
+                <Badge tone="danger" dotColor="#EF4444">
+                  <ShieldAlert className="me-1 inline h-3 w-3" />
+                  מתג השבתת חירום פעיל — שחרר לפני שיגור
+                </Badge>
               )}
             </div>
-            <button
+
+            <Button
               type="submit"
-              disabled={submitting || !goalText.trim()}
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+              variant="primary"
+              size="md"
+              loading={submitting}
+              disabled={!goalText.trim()}
+              icon={<Play className="h-3.5 w-3.5" />}
             >
-              <Play className="h-4 w-4" />
               {submitting ? "מתכנן ומשגר..." : "שגר מטרה לסוכן ה-AI"}
-            </button>
+            </Button>
           </div>
         </form>
-      </div>
+      </section>
 
-      {/* Active Job Live Banner (if any job exists) */}
+      {/* Active / Most Recent Job Live Strip */}
       {activeJob && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-3">
+        <section aria-label="משימת עיבוד פעילה" className="panel p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
               <span
-                className={`inline-flex h-2.5 w-2.5 rounded-full ${
+                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
                   activeJob.status === "running"
                     ? "animate-pulse bg-[#3B82F6]"
                     : activeJob.status === "completed"
                     ? "bg-[#10B981]"
-                    : "bg-slate-500"
+                    : "bg-[#64748B]"
                 }`}
+                aria-hidden="true"
               />
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-semibold text-slate-100">{activeJob.title}</span>
-                  <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300" dir="ltr">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="truncate text-[13px] font-semibold text-ink-primary">
+                    {activeJob.title}
+                  </span>
+                  <Ltr mono className="rounded bg-subtle px-1.5 py-0.5 text-[11px] text-ink-secondary">
                     {activeJob.id}
+                  </Ltr>
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-ink-secondary">
+                  <span>
+                    עמדות:{" "}
+                    <Ltr mono className="text-ink-primary">
+                      {activeJob.assigned_node_ids.join(", ") || "—"}
+                    </Ltr>
+                  </span>
+                  <span>
+                    שיבושים אוטונומיים: <Ltr mono>{activeJob.disruptions_handled}</Ltr>
+                  </span>
+                  <span>
+                    התערבויות ידניות:{" "}
+                    <Ltr mono className="font-semibold text-[#34D399]">
+                      {activeJob.human_interventions}
+                    </Ltr>
                   </span>
                 </div>
-                <div className="mt-0.5 text-xs text-slate-400">
-                  עמדות מוקצות:{" "}
-                  <span className="font-mono text-slate-200" dir="ltr">
-                    {activeJob.assigned_node_ids.join(", ") || "—"}
-                  </span>{" "}
-                  | שיבושים שטופלו אוטונומית: {activeJob.disruptions_handled} | התערבויות ידניות:{" "}
-                  <strong className="text-emerald-400">{activeJob.human_interventions}</strong>
-                </div>
               </div>
             </div>
-            <div className="flex items-center gap-4 text-xs">
-              <div className="text-end">
-                <div className="font-semibold text-slate-100" dir="ltr">
-                  {activeJob.completed_docs} / {activeJob.total_docs} ({activeJob.progress_percent.toFixed(1)}%)
-                </div>
-                <div className="text-slate-400" dir="ltr">
+
+            <div className="flex items-center gap-4">
+              <div className="flex flex-col items-end gap-0.5">
+                <Ltr block mono className="text-[13px] font-semibold text-ink-primary">
+                  {activeJob.completed_docs}/{activeJob.total_docs} ({activeJob.progress_percent.toFixed(1)}%)
+                </Ltr>
+                <Ltr block mono className="text-[11px] text-ink-muted">
                   {activeJob.throughput_docs_per_sec.toFixed(1)} docs/s
                   {activeJob.last_preemption_ms !== null
-                    ? ` | Preempt: ${activeJob.last_preemption_ms.toFixed(0)}ms`
+                    ? ` · Preempt ${Math.round(activeJob.last_preemption_ms)}ms`
                     : ""}
-                </div>
+                </Ltr>
               </div>
-              <button
-                type="button"
-                onClick={() => onNavigateTab("jobs")}
-                className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-              >
+              <Button variant="secondary" size="xs" onClick={() => onNavigateTab("jobs")}>
                 פרטי משימה והשוואה
-              </button>
+              </Button>
             </div>
           </div>
-          <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+
+          <div
+            className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-subtle"
+            role="progressbar"
+            aria-valuenow={Math.round(activeJob.progress_percent)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="התקדמות משימת עיבוד"
+          >
             <div
-              className="h-full rounded-full bg-gradient-to-l from-blue-500 to-emerald-400 transition-all duration-300"
-              style={{ width: `${Math.min(100, activeJob.progress_percent)}%` }}
+              className="h-full rounded-full transition-[width] duration-300 ease-expo"
+              style={{
+                width: `${Math.min(100, activeJob.progress_percent)}%`,
+                backgroundColor: activeJob.status === "completed" ? "#10B981" : "#3B82F6",
+              }}
             />
           </div>
-        </div>
+        </section>
       )}
 
-      {/* Split Live Pulse: Quick Endpoint Strip + Latest AI Decisions */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Compact Endpoint Map Preview */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 lg:col-span-7">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-100">מצב עמדות חי (לחץ לפרטים ופעולות)</h3>
+      {/* Split Operational View: 10-Node Live Matrix + Streamlined Autonomous Decisions */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        {/* Compact Endpoint Matrix */}
+        <section aria-label="תמונת מצב עמדות חיה" className="panel flex flex-col xl:col-span-7">
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+            <h3 className="text-[13px] font-semibold text-ink-primary">
+              מצב עמדות קצה חי
+            </h3>
             <button
               type="button"
               onClick={() => onNavigateTab("nodes")}
-              className="text-xs text-blue-400 hover:text-blue-300"
+              className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[#60A5FA] transition-colors hover:text-[#93C5FD]"
             >
-              מפה מלאה ←
+              <span>מפה וטבלה מלאה</span>
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+
+          <div className="grid grid-cols-2 gap-2.5 p-4 sm:grid-cols-5">
             {nodes.map((node) => {
               const meta = STATUS_META[node.status] || STATUS_META.available;
               return (
@@ -356,95 +406,135 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
                   key={node.node_id}
                   type="button"
                   onClick={() => onSelectNode(node.node_id)}
-                  className={`flex flex-col rounded-lg border p-2.5 text-start transition hover:brightness-110 ${meta.bgClass} ${meta.borderClass}`}
+                  className="group flex cursor-pointer flex-col rounded-[8px] border border-[var(--border-subtle)] bg-canvas/80 p-3 text-start transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-elevated"
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-xs font-bold text-slate-100" dir="ltr">
-                      {node.node_id}
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="flex items-center gap-1.5">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          node.status === "processing" ? "animate-pulse" : ""
+                        }`}
+                        style={{ backgroundColor: meta.hex }}
+                        aria-hidden="true"
+                      />
+                      <Ltr mono className="text-xs font-semibold text-ink-primary">
+                        {node.node_id}
+                      </Ltr>
                     </span>
-                    <span
-                      className="h-2.5 w-2.5 rounded-full"
-                      style={{ backgroundColor: meta.dotStyle }}
+                    {node.is_critical && (
+                      <Shield
+                        className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]"
+                        aria-label="עמדה קריטית מוגנת"
+                      />
+                    )}
+                  </div>
+
+                  <span className="mt-1 truncate text-[11px] text-ink-secondary">
+                    {node.display_name_he}
+                  </span>
+
+                  {/* Thin CPU Utilization Track */}
+                  <div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-subtle">
+                    <div
+                      className="h-full rounded-full transition-[width] duration-300"
+                      style={{
+                        width: `${Math.min(100, node.cpu_percent)}%`,
+                        backgroundColor: meta.hex,
+                      }}
                     />
                   </div>
-                  <div className="mt-1 truncate text-[11px] text-slate-300">
-                    {node.display_name_he}
-                  </div>
-                  <div className="mt-2 flex items-center justify-between text-[10px] text-slate-300" dir="ltr">
-                    <span>{Math.round(node.cpu_percent)}% CPU</span>
-                    <span>{Math.round(node.estimated_watts)}W</span>
+
+                  <div className="mt-2 flex items-center justify-between text-[11px] text-ink-muted">
+                    <Ltr mono>{Math.round(node.cpu_percent)}%</Ltr>
+                    <Ltr mono className="text-ink-secondary">
+                      {Math.round(node.estimated_watts)}W
+                    </Ltr>
                   </div>
                 </button>
               );
             })}
           </div>
-        </div>
+        </section>
 
-        {/* Latest Hebrew AI Decisions */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 lg:col-span-5">
-          <div className="mb-3 flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-100">החלטות אחרונות של סוכן ה-AI</h3>
+        {/* Streamlined Recent Autonomous Decisions */}
+        <section aria-label="החלטות אחרונות של הסוכן" className="panel flex flex-col xl:col-span-5">
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+            <h3 className="text-[13px] font-semibold text-ink-primary">
+              החלטות אחרונות של סוכן ה-AI
+            </h3>
             <button
               type="button"
               onClick={() => onNavigateTab("logs")}
-              className="text-xs text-blue-400 hover:text-blue-300"
+              className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[#60A5FA] transition-colors hover:text-[#93C5FD]"
             >
-              יומן מלא ←
+              <span>יומן מלא</span>
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
-          {agentLogs.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
-              טרם נרשמו החלטות סוכן. שגר מטרה בעברית למעלה כדי לראות תכנון אוטונומי חי.
-            </div>
-          ) : (
-            <div className="max-h-64 space-y-2.5 overflow-y-auto pe-1">
-              {[...agentLogs]
-                .reverse()
-                .slice(0, 6)
-                .map((log) => (
-                  <div
-                    key={log.id}
-                    className={`rounded-lg border p-2.5 text-xs ${
-                      log.plan_changed
-                        ? "border-amber-500/40 bg-amber-500/5"
-                        : "border-slate-800 bg-slate-950/60"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        {log.plan_changed && (
-                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
-                            תכנון מחדש
-                          </span>
-                        )}
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                            log.policy_verdict === "approved"
-                              ? "bg-emerald-500/15 text-emerald-300"
+
+          <div className="flex-1 p-3">
+            {agentLogs.length === 0 ? (
+              <EmptyState
+                icon={<Brain className="h-4 w-4" />}
+                title="אין עדיין החלטות פעילות"
+                description="שגר מטרה בעברית בחלק העליון כדי לצפות בתכנון האוטונומי, אישורי המדיניות והתכנון מחדש בזמן אמת."
+              />
+            ) : (
+              <div className="max-h-[268px] divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                {[...agentLogs]
+                  .reverse()
+                  .slice(0, 6)
+                  .map((log) => (
+                    <div key={log.id} className="py-2.5 first:pt-1 last:pb-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {log.plan_changed && <Badge tone="warning">תכנון מחדש</Badge>}
+                          <Badge
+                            tone={
+                              log.policy_verdict === "approved"
+                                ? "success"
+                                : log.policy_verdict === "blocked"
+                                ? "danger"
+                                : "neutral"
+                            }
+                          >
+                            {log.policy_verdict === "approved"
+                              ? "אושר"
                               : log.policy_verdict === "blocked"
-                              ? "bg-red-500/15 text-red-300"
-                              : "bg-slate-800 text-slate-300"
-                          }`}
-                        >
-                          {log.policy_verdict === "approved"
-                            ? "אושר"
-                            : log.policy_verdict === "blocked"
-                            ? "נחסם"
-                            : "תצפית"}
-                        </span>
+                              ? "נחסם"
+                              : "תצפית"}
+                          </Badge>
+                          <Ltr mono className="text-[10px] text-ink-muted">
+                            {log.event_type}
+                          </Ltr>
+                        </div>
+                        <Ltr mono className="text-[11px] text-ink-faint">
+                          {formatTimeLtr(log.timestamp)}
+                        </Ltr>
                       </div>
-                      <span className="font-mono text-[10px] text-slate-500" dir="ltr">
-                        {formatTimeLtr(log.timestamp)}
-                      </span>
+                      <p className="mt-1.5 line-clamp-2 text-xs font-medium text-ink-primary">
+                        {log.decision_he}
+                      </p>
+                      {log.outcome_he && (
+                        <p className="mt-0.5 line-clamp-1 text-[11px] text-ink-secondary">
+                          {log.outcome_he}
+                        </p>
+                      )}
                     </div>
-                    <p className="mt-1.5 font-medium text-slate-200">{log.decision_he}</p>
-                    <p className="mt-0.5 text-[11px] text-slate-400">{log.outcome_he}</p>
-                  </div>
-                ))}
-            </div>
-          )}
-        </div>
+                  ))}
+              </div>
+            )}
+          </div>
+        </section>
       </div>
+
+      {/* Quiet Single-Line Honesty & Topology Footer Disclosure */}
+      {topologyDisclosureHe && (
+        <div className="flex items-center gap-2 px-1 text-[11px] text-ink-muted">
+          <Info className="h-3.5 w-3.5 shrink-0 text-ink-faint" aria-hidden="true" />
+          <span>{topologyDisclosureHe}</span>
+        </div>
+      )}
     </div>
   );
 };
