@@ -49,12 +49,15 @@ Environment="OLLAMA_HOST=0.0.0.0:11434"
 EOF
 sudo systemctl daemon-reload && sudo systemctl restart ollama
 
-# 3. Firewall: expose ONLY TCP 8000 (Dashboard/API/WS) + SSH 22; block external 11434!
+# 3. Firewall: expose ONLY TCP 8000 (Dashboard/API/WS) + SSH 22; deny 11434 on external NIC!
+EXT_IF=$(ip route show default | awk '{print $5}' | head -n1)
 sudo ufw default deny incoming
 sudo ufw allow 22/tcp
 sudo ufw allow 8000/tcp
 sudo ufw allow in on docker0 to any port 11434 proto tcp
+sudo ufw insert 1 deny in on "$EXT_IF" to any port 11434 proto tcp
 sudo ufw --force enable
+# Note: after `docker compose up -d`, also allow its bridge interface (`br-*`) to port 11434 if needed.
 
 # 4. Copy repository + pre-cached offline bundle (`models_cache/`, `backend/static/`, `data/synthetic_docs.json`)
 #    from your dev PC via scp/rsync into ~/ComputeGrid, then launch:
