@@ -446,6 +446,40 @@ async def tool_generate_efficiency_report(
     return report
 
 
+async def tool_get_cluster_state_compact(session: AsyncSession) -> dict[str, Any]:
+    """Compact ~200-token cluster view optimized for fast CPU-only local Ollama tool calling."""
+    nodes_res = await session.execute(select(Node).order_by(Node.efficiency_docs_per_wh.desc()))
+    nodes = list(nodes_res.scalars().all())
+    jobs_res = await session.execute(select(Job).where(Job.status.in_(["running", "queued"])))
+    active_jobs = list(jobs_res.scalars().all())
+    policy = await policy_engine.get_state(session)
+    power_summary = energy_engine.compute_cluster_power_summary(nodes)
+    return {
+        "watts": round(power_summary["actual_watts"]),
+        "cap_w": policy.max_cluster_power_watts,
+        "nodes": [
+            {
+                "id": n.node_id,
+                "st": n.status,
+                "docs_wh": round(n.efficiency_docs_per_wh),
+                "idle_w": round(n.idle_watts),
+                "load_w": round(n.load_watts),
+                "crit": n.is_critical,
+            }
+            for n in nodes
+        ],
+        "running_jobs": [
+            {
+                "id": j.id,
+                "done": j.completed_docs,
+                "total": j.total_docs,
+                "nodes": json.loads(j.assigned_node_ids_json or "[]"),
+            }
+            for j in active_jobs
+        ],
+    }
+
+
 async def dispatch_tool_call(
     session: AsyncSession,
     tool_name: str,
@@ -456,7 +490,7 @@ async def dispatch_tool_call(
 ) -> dict[str, Any]:
     """Execute a named tool call from Ollama through strict PolicyEngine guardrails."""
     if tool_name == "get_cluster_state":
-        return await tool_get_cluster_state(session)
+        return await tool_get_cluster_state_compact(session)
     if tool_name == "estimate_plan":
         return await tool_estimate_plan(
             session,

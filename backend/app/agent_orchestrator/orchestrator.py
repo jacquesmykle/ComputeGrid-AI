@@ -16,6 +16,7 @@ from backend.app.agent_orchestrator.tools import (
     tool_estimate_plan,
     tool_generate_efficiency_report,
     tool_get_cluster_state,
+    tool_get_cluster_state_compact,
     tool_reallocate_job,
     tool_set_node_power_state,
     tool_start_compute_job,
@@ -155,12 +156,15 @@ class AIOrchestrator:
         # Try local Ollama tool-calling loop first
         created_job: Optional[dict[str, Any]] = None
         if await self.llm.is_available():
+            compact_snapshot = await tool_get_cluster_state_compact(session)
             prompt = (
                 f"מטרת המשתמש בעברית: {req.goal_text_he}\n"
                 f"כמות מסמכים: {doc_count} | זמן יעד: {deadline_sec} שניות | "
                 f"מגבלת הספק: {effective_cap if effective_cap else 'ללא מגבלה'}.\n"
-                "בצע: 1) get_cluster_state, 2) estimate_plan על תת-קבוצת העמדות היעילה ביותר (docs/Wh), "
-                "3) start_compute_job, 4) העבר עמדות לא נחוצות ובזבזניות (כגון WS-06) למצב שינה באמצעות set_node_power_state."
+                f"מצב אשכול נוכחי (מדורג לפי docs_wh מהגבוה לנמוך): {json.dumps(compact_snapshot, ensure_ascii=False)}\n"
+                "הפעל ישירות את הכלים: 1) start_compute_job על 4 העמדות הזמינות (st=available, crit=false) בעלות docs_wh הגבוה ביותר "
+                "(כגון WS-02, WS-03, WS-01, WS-04), 2) set_node_power_state(target_state='sleep') לעמדות הזמינות הפחות יעילות שאינן נבחרות "
+                "(כגון WS-06 ו-WS-05). לעולם אל תיגע ב-WS-07 או בעמדות user_active. בסיום השב בתקציר קצר בעברית בלבד."
             )
 
             async def _exec(t_name: str, t_args: dict[str, Any]) -> dict[str, Any]:

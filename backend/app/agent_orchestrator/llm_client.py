@@ -112,7 +112,12 @@ class OllamaClient:
                     "messages": messages,
                     "tools": OLLAMA_TOOLS,
                     "stream": False,
-                    "options": {"temperature": 0.15},
+                    "keep_alive": "30m",
+                    "options": {
+                        "temperature": 0.15,
+                        "num_ctx": 4096,
+                        "num_predict": 320,
+                    },
                 }
                 resp = await client.post(f"{self.base_url}/api/chat", json=payload)
                 resp.raise_for_status()
@@ -161,7 +166,7 @@ class OllamaClient:
                 traces=traces,
             )
         except Exception as exc:
-            logger.warning("Ollama unavailable/failed (%s); activating deterministic Hebrew fallback", exc)
+            logger.warning("Ollama unavailable/failed (%r); activating deterministic Hebrew fallback", exc)
             self._last_probe_ok = False
             self._last_probe_mono = time.monotonic()
             return LLMRunResult(
@@ -169,7 +174,7 @@ class OllamaClient:
                 model=self.model,
                 final_message_he="",
                 traces=traces,
-                error=str(exc),
+                error=repr(exc),
             )
         finally:
             if owns_client and client is not None:
