@@ -1,0 +1,47 @@
+@import "@fontsource/heebo/400.css";
+@import "@fontsource/heebo/500.css";
+@import "@fontsource/heebo/600.css";
+@import "@fontsource/heebo/700.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-family: "Heebo", system-ui, -apple-system, sans-serif;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0f172a;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #334155;
+    border-radius: 4px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #475569;
+  }
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #final-report-printable,
+  #final-report-printable * {
+    visibility: visible;
+  }
+  #final-report-printable {
+    position: fixed;
+    inset: 0;
+    background: #0f172a !important;
+    color: #f8fafc !important;
+    overflow: visible !important;
+    max-height: none !important;
+  }
+}

@@ -1,0 +1,251 @@
+"""Nodes router — registration, heartbeats, detail view, power control, and judge chaos/demo injectors."""
+
+from __future__ import annotations
+
+from datetime import timedelta, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.database import get_db
+from backend.app.engines.compute_engine import compute_engine, serialize_node
+from backend.app.engines.energy_engine import energy_engine
+from backend.app.models import Chunk, Node, PolicyAudit, utcnow
+from backend.app.schemas import NodeHeartbeatRequest, NodePowerRequest, NodeRegisterRequest
+from backend.app.ws_hub import ws_hub
+
+router = APIRouter(prefix="/api/nodes", tags=["nodes"])
+
+
+@router.get("")
+async def list_nodes(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    res = await db.execute(select(Node).order_by(Node.node_id.asc()))
+    return [serialize_node(n) for n in res.scalars().all()]
+
+
+@router.post("/reset-lab")
+async def reset_lab(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    nodes = await compute_engine.reset_lab_to_baseline(db)
+    await energy_engine.record_snapshot(db)
+    return {
+        "ok": True,
+        "lab_epoch": compute_engine.lab_epoch,
+        "message_he": "המעבדה אופסה בהצלחה למצב הבסיס (6 זמינות / 3 בשימוש משתמש / 1 בשינה).",
+        "nodes": [serialize_node(n) for n in nodes],
+    }
+
+
+@router.post("/register")
+async def register_node(
+    req: NodeRegisterRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    node = await db.get(Node, req.node_id)
+    now = utcnow()
+    if node is None:
+        init_state = req.initial_state or "available"
+        idle_w = req.idle_watts or 35.0
+        load_w = req.load_watts or 95.0
+        sleep_w = req.sleep_watts or 4.0
+        cpu_pct = 28.0 if init_state == "user_active" else (0.0 if init_state == "sleep" else 7.0)
+        node = Node(
+            node_id=req.node_id,
+            display_name_he=req.display_name_he or f"עמדת קצה {req.node_id}",
+            status=init_state,
+            initial_state=init_state,
+            cpu_cores=req.cpu_cores or 4,
+            ram_gb=req.ram_gb or 16,
+            gpu_profile=req.gpu_profile,
+            idle_watts=idle_w,
+            load_watts=load_w,
+            sleep_watts=sleep_w,
+            efficiency_tier=req.efficiency_tier or "Standard",
+            is_critical=bool(req.is_critical),
+            power_mode_simulated=req.power_mode_simulated,
+            cpu_percent=cpu_pct,
+            estimated_watts=energy_engine.calculate_node_watts(init_state, idle_w, load_w, sleep_w, cpu_pct),
+            connected=True,
+            last_heartbeat_at=now,
+        )
+        db.add(node)
+    else:
+        node.connected = True
+        node.last_heartbeat_at = now
+        if node.status == "offline":
+            node.status = node.initial_state
+        node.power_mode_simulated = req.power_mode_simulated
+        node.updated_at = now
+
+    await db.commit()
+    await db.refresh(node)
+    await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
+    return {
+        "ok": True,
+        "node_id": node.node_id,
+        "status": node.status,
+        "lab_epoch": compute_engine.lab_epoch,
+    }
+
+
+@router.get("/{node_id}")
+async def get_node_detail(node_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    node = await db.get(Node, node_id)
+    if node is None:
+        raise HTTPException(status_code=404, detail="העמדה לא נמצאה")
+
+    chunks_res = await db.execute(
+        select(Chunk)
+        .where(Chunk.assigned_node_id == node_id)
+        .order_by(Chunk.assigned_at.desc())
+        .limit(15)
+    )
+    audits_res = await db.execute(
+        select(PolicyAudit)
+        .where(PolicyAudit.target_node_id == node_id)
+        .order_by(PolicyAudit.timestamp.desc())
+        .limit(15)
+    )
+    return {
+        "node": serialize_node(node),
+        "recent_chunks": [
+            {
+                "id": c.id,
+                "job_id": c.job_id,
+                "doc_count": c.doc_count,
+                "status": c.status,
+                "embedding_dim": c.embedding_dim,
+                "processing_time_ms": c.processing_time_ms,
+                "energy_wh": c.energy_wh,
+                "completed_at": c.completed_at.isoformat() if c.completed_at else None,
+            }
+            for c in chunks_res.scalars().all()
+        ],
+        "recent_audits": [
+            {
+                "id": a.id,
+                "timestamp": a.timestamp.isoformat(),
+                "action": a.action,
+                "verdict": a.verdict,
+                "rule_name": a.rule_name,
+                "reason_he": a.reason_he,
+            }
+            for a in audits_res.scalars().all()
+        ],
+    }
+
+
+@router.post("/{node_id}/heartbeat")
+async def node_heartbeat(
+    node_id: str,
+    req: NodeHeartbeatRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    node = await db.get(Node, node_id)
+    if node is None:
+        raise HTTPException(status_code=404, detail="העמדה אינה רשומה")
+
+    now = utcnow()
+    node.connected = True
+    node.last_heartbeat_at = now
+    node.cpu_percent = req.cpu_percent
+    node.ram_percent = req.ram_percent
+    node.temperature_c = req.temperature_c
+    node.power_mode_simulated = req.power_mode_simulated
+    if node.status == "offline":
+        node.status = req.status or node.initial_state
+
+    # Self-healing orphan-chunk recovery: if controller thinks node is processing a chunk
+    # assigned >4s ago, yet worker heartbeat reports idle (active_chunk_id is None), requeue cleanly.
+    requeue_needed = False
+    if node.status == "processing" and node.active_chunk_id and req.active_chunk_id is None:
+        orphan = await db.get(Chunk, node.active_chunk_id)
+        if orphan and orphan.status == "assigned" and orphan.assigned_at is not None:
+            assigned_ts = (
+                orphan.assigned_at.replace(tzinfo=timezone.utc)
+                if orphan.assigned_at.tzinfo is None
+                else orphan.assigned_at
+            )
+            if (now - assigned_ts) > timedelta(seconds=4.0):
+                orphan.status = "pending"
+                orphan.assigned_node_id = None
+                orphan.assigned_at = None
+                node.active_chunk_id = None
+                node.active_job_id = None
+                node.status = "available"
+                requeue_needed = True
+
+    node.estimated_watts = energy_engine.calculate_node_watts(
+        node.status, node.idle_watts, node.load_watts, node.sleep_watts, node.cpu_percent
+    )
+    node.updated_at = now
+    await db.commit()
+
+    if requeue_needed:
+        await compute_engine.dispatch_pending_chunks(db)
+
+    await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
+    pending = await ws_hub.drain_pending_commands(node_id)
+    return {
+        "ok": True,
+        "status": node.status,
+        "lab_epoch": compute_engine.lab_epoch,
+        "pending_commands": pending,
+    }
+
+
+@router.post("/{node_id}/power")
+async def set_node_power(
+    node_id: str,
+    req: NodePowerRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    target = "sleep" if req.target_state == "sleep" else "wake"
+    return await compute_engine.set_node_power_state(
+        db,
+        node_id=node_id,
+        target_state=target,
+        reason=req.reason,
+        actor="api_user",
+    )
+
+
+@router.post("/{node_id}/simulate/user-return")
+async def simulate_user_return(node_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    result = await compute_engine.handle_user_return(db, node_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail="העמדה לא נמצאה")
+    return result
+
+
+@router.post("/{node_id}/simulate/offline")
+async def simulate_node_offline(node_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    result = await compute_engine.handle_node_offline(
+        db,
+        node_id,
+        notify_agent_crash=True,
+        reason="הזרקת נפילת עמדה מלוח ההדגמה",
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail="העמדה לא נמצאה")
+    return result
+
+
+@router.post("/{node_id}/simulate/available")
+async def simulate_node_available(node_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    node = await db.get(Node, node_id)
+    if node is None:
+        raise HTTPException(status_code=404, detail="העמדה לא נמצאה")
+    node.status = "available"
+    node.cpu_percent = 7.0
+    node.estimated_watts = energy_engine.calculate_node_watts(
+        "available", node.idle_watts, node.load_watts, node.sleep_watts, node.cpu_percent
+    )
+    node.temperature_c = 36.0
+    node.updated_at = utcnow()
+    await db.commit()
+    await ws_hub.send_agent_command(node_id, {"command": "RESET_STATE", "status": "available"})
+    await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
+    await compute_engine.dispatch_pending_chunks(db)
+    return {"ok": True, "node": serialize_node(node)}

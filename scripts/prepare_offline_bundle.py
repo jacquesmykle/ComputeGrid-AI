@@ -1,0 +1,121 @@
+"""Offline & Air-Gapped Bundle Preparation Script for ComputeGrid AI.
+
+1. Pre-downloads the local ONNX embedding model (`intfloat/multilingual-e5-small`) into `models_cache/`.
+2. Verifies real 384-dim Hebrew inference locally.
+3. Generates 500 realistic synthetic Hebrew enterprise documents (`data/synthetic_docs.json`).
+4. Builds the Hebrew (RTL) React dashboard into `backend/static/` (self-hosted Heebo font).
+5. Audits `backend/static/` to ensure ZERO external CDN/font/script requests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+FORBIDDEN_CDN_PATTERNS = [
+    r"fonts\.googleapis\.com",
+    r"fonts\.gstatic\.com",
+    r"cdn\.jsdelivr\.net",
+    r"unpkg\.com",
+    r"cdnjs\.cloudflare\.com",
+    r"cdn\.tailwindcss\.com",
+]
+
+
+def step_cache_onnx_model(cache_dir: Path) -> None:
+    print(f"[1/4] Pre-caching ONNX model intfloat/multilingual-e5-small -> {cache_dir}")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    from endpoint_agent.worker import LocalEmbeddingWorker
+
+    worker = LocalEmbeddingWorker(cache_dir=cache_dir, threads=2, preload=True)
+    res = worker.embed_chunk(
+        [
+            {
+                "doc_id": "CHECK-0001",
+                "title": "בדיקת מודל מקומי",
+                "content": "מערכת ComputeGrid AI מבצעת חישוב Embeddings מקומי מלא בעברית ללא ענן.",
+            }
+        ]
+    )
+    assert res.completed and res.embedding_dim == 384 and res.avg_vector_norm > 0.5, (
+        f"Unexpected ONNX verification result: {res}"
+    )
+    print(
+        f"      OK: verified real {res.embedding_dim}-dim vector "
+        f"(norm={res.avg_vector_norm:.4f}, time={res.processing_time_ms:.0f}ms)"
+    )
+
+
+def step_generate_dataset(doc_count: int) -> None:
+    print(f"[2/4] Generating {doc_count} synthetic Hebrew enterprise documents...")
+    from data.generate_dataset import generate_documents
+    import json
+
+    out_path = PROJECT_ROOT / "data" / "synthetic_docs.json"
+    docs = generate_documents(count=doc_count, seed=42)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(docs, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"      OK: wrote {len(docs)} synthetic documents -> {out_path}")
+
+
+def step_build_frontend(skip_build: bool = False) -> None:
+    frontend_dir = PROJECT_ROOT / "frontend"
+    static_dir = PROJECT_ROOT / "backend" / "static"
+    if skip_build and (static_dir / "index.html").exists():
+        print("[3/4] Skipping frontend rebuild (--skip-frontend-build)")
+        return
+
+    print("[3/4] Building Hebrew (RTL) frontend bundle -> backend/static/...")
+    npm_exe = "npm.cmd" if os.name == "nt" else "npm"
+    if not (frontend_dir / "node_modules").exists():
+        subprocess.run([npm_exe, "install", "--no-audit", "--no-fund"], cwd=frontend_dir, check=True)
+    subprocess.run([npm_exe, "run", "build"], cwd=frontend_dir, check=True)
+    assert (static_dir / "index.html").exists(), "backend/static/index.html missing after build!"
+    print(f"      OK: built static bundle -> {static_dir}")
+
+
+def step_audit_airgap() -> None:
+    print("[4/4] Auditing backend/static/ for zero external CDN URLs...")
+    static_dir = PROJECT_ROOT / "backend" / "static"
+    violations: list[str] = []
+    for file_path in static_dir.rglob("*"):
+        if file_path.suffix.lower() not in {".html", ".css", ".js"}:
+            continue
+        text = file_path.read_text(encoding="utf-8", errors="ignore")
+        for pat in FORBIDDEN_CDN_PATTERNS:
+            if re.search(pat, text, re.IGNORECASE):
+                violations.append(f"{file_path.relative_to(PROJECT_ROOT)} matches {pat}")
+    if violations:
+        raise RuntimeError(f"Air-gap CDN audit failed: {violations}")
+    print("      OK: 0 external CDN/font/script references found (100% air-gapped ready).")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Prepare ComputeGrid AI offline bundle.")
+    parser.add_argument("--doc-count", type=int, default=500, help="Synthetic Hebrew doc count.")
+    parser.add_argument(
+        "--model-cache",
+        type=Path,
+        default=PROJECT_ROOT / "models_cache",
+        help="Local ONNX model cache directory.",
+    )
+    parser.add_argument("--skip-frontend-build", action="store_true")
+    args = parser.parse_args()
+
+    step_cache_onnx_model(args.model_cache)
+    step_generate_dataset(args.doc_count)
+    step_build_frontend(skip_build=args.skip_frontend_build)
+    step_audit_airgap()
+    print("\nComputeGrid AI offline bundle is ready!")
+
+
+if __name__ == "__main__":
+    main()

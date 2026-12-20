@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/components/agentlogpanel.tsx","./src/components/democontrolbar.tsx","./src/components/endpointmap.tsx","./src/components/energypanel.tsx","./src/components/finalreportmodal.tsx","./src/components/jobspanel.tsx","./src/components/kpioverview.tsx","./src/hooks/useclustersocket.ts"],"version":"5.9.3"}

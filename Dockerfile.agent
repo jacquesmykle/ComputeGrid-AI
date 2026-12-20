@@ -1,0 +1,16 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    ONNX_INTRA_OP_THREADS=2
+
+COPY endpoint_agent/requirements.txt /app/endpoint_agent/requirements.txt
+RUN pip install --no-cache-dir -r /app/endpoint_agent/requirements.txt
+
+COPY endpoint_agent /app/endpoint_agent
+COPY config /app/config
+
+CMD ["python", "-m", "endpoint_agent.agent"]
