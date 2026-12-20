@@ -162,9 +162,9 @@ class AIOrchestrator:
                 f"כמות מסמכים: {doc_count} | זמן יעד: {deadline_sec} שניות | "
                 f"מגבלת הספק: {effective_cap if effective_cap else 'ללא מגבלה'}.\n"
                 f"מצב אשכול נוכחי (מדורג לפי docs_wh מהגבוה לנמוך): {json.dumps(compact_snapshot, ensure_ascii=False)}\n"
-                "הפעל ישירות את הכלים: 1) start_compute_job על 4 העמדות הזמינות (st=available, crit=false) בעלות docs_wh הגבוה ביותר "
-                "(כגון WS-02, WS-03, WS-01, WS-04), 2) set_node_power_state(target_state='sleep') לעמדות הזמינות הפחות יעילות שאינן נבחרות "
-                "(כגון WS-06 ו-WS-05). לעולם אל תיגע ב-WS-07 או בעמדות user_active. בסיום השב בתקציר קצר בעברית בלבד."
+                "בצע בקריאה אחת במקביל: 1) set_node_power_state(target_state='sleep') לעמדות הזמינות הפחות יעילות שאינן נבחרות "
+                "(WS-06 ו-WS-05), 2) start_compute_job על 4 העמדות הזמינות (st=available, crit=false) בעלות docs_wh הגבוה ביותר "
+                "(WS-02, WS-03, WS-01, WS-04). לעולם אל תיגע ב-WS-07 או בעמדות user_active."
             )
 
             async def _exec(t_name: str, t_args: dict[str, Any]) -> dict[str, Any]:
@@ -197,7 +197,9 @@ class AIOrchestrator:
                 )
                 return res
 
-            llm_res = await self.llm.run_tool_loop(prompt, _exec)
+            llm_res = await self.llm.run_tool_loop(
+                prompt, _exec, max_steps=3, stop_after_tool="start_compute_job"
+            )
             if llm_res.used_ollama and created_job is not None:
                 await self._log(
                     session,

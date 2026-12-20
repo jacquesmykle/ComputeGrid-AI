@@ -82,6 +82,7 @@ class OllamaClient:
         tool_executor: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
         max_steps: int = 6,
         timeout_override_sec: Optional[float] = None,
+        stop_after_tool: Optional[str] = None,
     ) -> LLMRunResult:
         """Run a multi-turn Ollama /api/chat tool-calling session; return used_ollama=False on failure."""
         if not await self.is_available():
@@ -135,6 +136,7 @@ class OllamaClient:
                         traces=traces,
                     )
 
+                stop_triggered = False
                 for call in tool_calls:
                     fn = call.get("function") or {}
                     t_name = str(fn.get("name", ""))
@@ -157,6 +159,16 @@ class OllamaClient:
                             "name": t_name,
                             "content": json.dumps(result, ensure_ascii=False),
                         }
+                    )
+                    if stop_after_tool and t_name == stop_after_tool and result.get("ok"):
+                        stop_triggered = True
+
+                if stop_triggered:
+                    return LLMRunResult(
+                        used_ollama=True,
+                        model=self.model,
+                        final_message_he=f"מודל {self.model} ניתח את יעילות האשכול ושיגר את המשימה באישור מנוע המדיניות.",
+                        traces=traces,
                     )
 
             return LLMRunResult(
