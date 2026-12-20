@@ -8,32 +8,55 @@ import { Ltr } from "../components/ui/Ltr";
  */
 export function renderMixedHebrew(text: string): React.ReactNode {
   if (!text) return text;
-  // Replace ASCII hyphen after single Hebrew prefixes (ו-, ב-, ל-, מ-, כ-, ש-) before numbers/Latin
-  // with a Hebrew maqaf (־) so RTL bidi never flips "ו-41.0%" into "41.0%-ו".
-  const normalized = text.replace(/(^|[\s(])([ובלמכשה])-(\d|[A-Za-z₪])/g, "$1$2־$3");
+  // Replace ASCII hyphen after 1- or 2-letter Hebrew prefixes (ו-, ב-, ל-, מ-, כ-, לכ-, מכ-)
+  // before numbers/Latin/shekel with a Hebrew maqaf (־) so RTL bidi never flips prefixes across hyphens.
+  const normalized = text.replace(/(^|[\s(])([ובלמכשה]{1,2})-(\d|[A-Za-z₪])/g, "$1$2־$3");
 
   // Strictly linear O(n) single-token scanner (zero nested/backtracking quantifiers for safe-regex compliance).
-  // Adjacent Latin/unit tokens separated by a single space are merged below so "RAG Embeddings" and "402 W" stay in one <bdi dir="ltr">.
-  const tokenPattern = /(?:₪\d[\d.]*|[A-Za-z][A-Za-z0-9._:/-]*|\d[\d.]*%?)/g;
-  const unitSet = new Set(["W", "Wh", "kWh", "docs/s", "docs/Wh", "ms", "s", "GB", "MB", "GPU", "CPU"]);
+  // Adjacent number+unit tokens (with or without space) and Latin phrases merge into one <bdi dir="ltr">
+  // while leaving trailing sentence punctuation outside <bdi>.
+  const tokenPattern = /(?:₪\d[\d.,]*|[A-Za-z][A-Za-z0-9._:/-]*|\d[\d.,]*%?)/g;
+  const unitSet = new Set([
+    "W",
+    "Wh",
+    "kWh",
+    "docs/s",
+    "docs/Wh",
+    "ms",
+    "s",
+    "GB",
+    "MB",
+    "GPU",
+    "CPU",
+    "M",
+    "h",
+    "d",
+  ]);
+  const trailingPunct = new Set([".", ",", ":", ";", "-", "/"]);
 
   const ranges: Array<{ start: number; end: number; isNum: boolean }> = [];
   let match: RegExpExecArray | null;
   while ((match = tokenPattern.exec(normalized)) !== null) {
     const start = match.index;
-    const end = start + match[0].length;
-    const tok = match[0];
+    let end = start + match[0].length;
+    while (end > start && trailingPunct.has(normalized[end - 1])) {
+      end -= 1;
+    }
+    if (end <= start) continue;
+
+    const tok = normalized.slice(start, end);
     const isNum = /^\d/.test(tok) && !tok.endsWith("%");
     const prev = ranges[ranges.length - 1];
+    const gap = prev ? normalized.slice(prev.end, start) : null;
 
-    // Keep pure Hebrew-embedded standalone integers (like "4 עמדות") as plain RTL unless followed by a Latin unit or "%"
-    if (prev && normalized.slice(prev.end, start) === " ") {
+    // Keep pure Hebrew-embedded standalone integers (like "4 עמדות") as plain RTL unless paired with a Latin unit or "%"
+    if (prev && (gap === "" || gap === " ")) {
       if (prev.isNum && unitSet.has(tok)) {
         prev.end = end;
         prev.isNum = false;
         continue;
       }
-      if (!prev.isNum && !isNum) {
+      if (gap === " " && !prev.isNum && !isNum) {
         prev.end = end;
         continue;
       }
@@ -138,6 +161,14 @@ export function summarizeDecision(entry: AgentLogEntry): {
   const outcomeTone: "ok" | "blue" | "bad" =
     outcomeLabel === "נחסם" ? "bad" : outcomeLabel === "תכנון מחדש" ? "blue" : "ok";
 
+  if (type === "KILL_SWITCH") {
+    return {
+      title: "עצירת חירום הופעלה",
+      detail: decision || outcome || "כל העמדות שוחררו למצב בטוח ופעולות הסוכן נחסמו",
+      outcomeLabel,
+      outcomeTone,
+    };
+  }
   if (entry.policy_verdict === "blocked") {
     return {
       title: "פעולה נחסמה על ידי המדיניות",

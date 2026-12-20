@@ -58,6 +58,7 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
     data: NodeDetailResponse | null;
   }>({ nodeId: null, data: null });
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [detailRefreshTick, setDetailRefreshTick] = useState(0);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.node_id === selectedNodeId) ?? null,
@@ -77,7 +78,7 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedNodeId, nodes, onFetchNodeDetail]);
+  }, [selectedNodeId, nodes, detailRefreshTick, onFetchNodeDetail]);
 
   const detail = selectedNodeId && detailState.nodeId === selectedNodeId ? detailState.data : null;
   const loadingDetail = Boolean(selectedNodeId && detailState.nodeId !== selectedNodeId);
@@ -148,6 +149,7 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
     setBusyAction(key);
     try {
       await fn();
+      setDetailRefreshTick((t) => t + 1);
     } finally {
       setBusyAction(null);
     }

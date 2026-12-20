@@ -224,3 +224,38 @@ async def test_ollama_mocked_tool_calling_loop(
             assert ws06 is not None and ws06.status == "sleep"
     finally:
         await mock_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ollama_warmup_uses_keep_alive_and_handles_failure_gracefully() -> None:
+    captured: list[dict[str, object]] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/generate":
+            captured.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"done": True})
+        return httpx.Response(404)
+
+    ok_client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+    try:
+        llm = OllamaClient(
+            base_url="http://127.0.0.1:11434",
+            model="qwen2.5:7b",
+            keep_alive="24h",
+            http_client=ok_client,
+        )
+        assert await llm.warmup() is True
+        assert len(captured) == 1
+        assert captured[0] == {"model": "qwen2.5:7b", "prompt": "", "stream": False, "keep_alive": "24h"}
+    finally:
+        await ok_client.aclose()
+
+    def fail_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    fail_client = httpx.AsyncClient(transport=httpx.MockTransport(fail_handler))
+    try:
+        llm_fail = OllamaClient(base_url="http://127.0.0.1:11434", model="qwen2.5:7b", http_client=fail_client)
+        assert await llm_fail.warmup() is False
+    finally:
+        await fail_client.aclose()

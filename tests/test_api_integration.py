@@ -161,3 +161,26 @@ async def test_demo_bar_actions_ws07_block_power_cap_kill_switch_and_reset(
     pol_after = await api_client.get("/api/policy/settings")
     assert pol_after.json()["kill_switch_active"] is False
     assert pol_after.json()["max_cluster_power_watts"] is None
+
+
+@pytest.mark.asyncio
+async def test_cors_blocks_untrusted_origin_and_allows_lab_origin(api_client: httpx.AsyncClient) -> None:
+    untrusted_get = await api_client.get("/api/health", headers={"Origin": "https://evil.example.com"})
+    assert untrusted_get.status_code == 200
+    assert "access-control-allow-origin" not in untrusted_get.headers
+    assert untrusted_get.headers.get("access-control-allow-credentials") != "true"
+
+    untrusted_preflight = await api_client.options(
+        "/api/agent/goal",
+        headers={
+            "Origin": "https://evil.example.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert untrusted_preflight.status_code == 400
+    assert "access-control-allow-origin" not in untrusted_preflight.headers
+
+    trusted_get = await api_client.get("/api/health", headers={"Origin": "https://192-168-2-210.sslip.io"})
+    assert trusted_get.status_code == 200
+    assert trusted_get.headers.get("access-control-allow-origin") == "https://192-168-2-210.sslip.io"
+    assert "access-control-allow-credentials" not in trusted_get.headers

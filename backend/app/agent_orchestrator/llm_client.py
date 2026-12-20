@@ -51,11 +51,13 @@ class OllamaClient:
         base_url: str | None = None,
         model: str | None = None,
         timeout_sec: float | None = None,
+        keep_alive: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = (base_url or settings.ollama_url).rstrip("/")
         self.model = model or settings.ollama_model
         self.timeout_sec = timeout_sec or settings.ollama_timeout_sec
+        self.keep_alive = keep_alive or settings.ollama_keep_alive
         self._injected_client = http_client
         self._last_probe_mono: float = 0.0
         self._last_probe_ok: bool = False
@@ -76,6 +78,35 @@ class OllamaClient:
         except Exception:
             self._last_probe_ok = False
         return self._last_probe_ok
+
+    async def warmup(self, timeout_sec: float = 120.0) -> bool:
+        """Preload the configured Ollama model into RAM with zero generated tokens."""
+        client = self._injected_client
+        owns_client = client is None
+        if owns_client:
+            client = httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=2.0))
+        try:
+            if client is None:
+                return False
+            resp = await client.post(
+                f"{self.base_url}/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": "",
+                    "stream": False,
+                    "keep_alive": self.keep_alive,
+                },
+            )
+            resp.raise_for_status()
+            self._last_probe_ok = True
+            self._last_probe_mono = time.monotonic()
+            return True
+        except Exception as exc:
+            logger.warning("Ollama warmup failed for %s: %r", self.model, exc)
+            return False
+        finally:
+            if owns_client and client is not None:
+                await client.aclose()
 
     async def run_tool_loop(
         self,
@@ -115,7 +146,7 @@ class OllamaClient:
                     "messages": messages,
                     "tools": OLLAMA_TOOLS,
                     "stream": False,
-                    "keep_alive": "30m",
+                    "keep_alive": self.keep_alive,
                     "options": {
                         "temperature": 0.15,
                         "num_ctx": 4096,

@@ -99,11 +99,19 @@ export default function App() {
     }
   }, [tone]);
 
-  // Preserve keyboard shortcuts 1-5 for switching primary views when not typing in inputs
+  // Preserve keyboard shortcuts 1-5 for switching primary views when not typing in inputs or inside any open modal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (newJobOpen || simDialogOpen || killConfirmOpen || selectedJob || state.reportModalOpen) {
+      if (
+        newJobOpen ||
+        simDialogOpen ||
+        killConfirmOpen ||
+        selectedJob ||
+        selectedNodeId ||
+        state.reportModalOpen ||
+        document.querySelector('[role="dialog"]')
+      ) {
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -115,7 +123,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [newJobOpen, simDialogOpen, killConfirmOpen, selectedJob, state.reportModalOpen]);
+  }, [newJobOpen, simDialogOpen, killConfirmOpen, selectedJob, selectedNodeId, state.reportModalOpen]);
 
   const handleTogglePowerCap = async () => {
     if (state.policy.max_cluster_power_watts != null) {

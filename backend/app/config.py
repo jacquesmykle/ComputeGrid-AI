@@ -27,6 +27,19 @@ class Settings(BaseSettings):
     ollama_timeout_sec: float = 25.0
     ollama_replan_enabled: bool = True
     ollama_replan_timeout_sec: float = 8.0
+    ollama_keep_alive: str = "24h"
+    ollama_warmup_on_startup: bool = True
+
+    # CORS allowlist (comma-separated origins; wildcard '*' is rejected to prevent credentialed reflection)
+    cors_origins: str = (
+        "https://192-168-2-210.sslip.io,"
+        "https://192.168.2.210.nip.io,"
+        "https://192.168.2.210,"
+        "http://127.0.0.1:8000,"
+        "http://localhost:8000,"
+        "http://127.0.0.1:5173,"
+        "http://localhost:5173"
+    )
 
     # Energy & Tariff
     tariff_ils_per_kwh: float = 0.62
@@ -58,6 +71,10 @@ class Settings(BaseSettings):
         if v == "" or v is None:
             return None
         return v
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip() and origin.strip() != "*"]
 
     def resolve_path(self, raw: str) -> Path:
         p = Path(raw)

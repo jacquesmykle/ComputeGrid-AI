@@ -56,6 +56,31 @@ async def _background_monitor_loop(stop_event: asyncio.Event) -> None:
             pass
 
 
+async def _ollama_keepwarm_loop(stop_event: asyncio.Event) -> None:
+    """Best-effort non-blocking startup and periodic warmup so qwen2.5:7b stays resident in RAM."""
+    if not settings.ollama_warmup_on_startup:
+        return
+    while not stop_event.is_set():
+        try:
+            if await orchestrator.llm.is_available(force_probe=True):
+                warmed = await orchestrator.llm.warmup()
+                if warmed:
+                    logger.info(
+                        "Ollama model %s preloaded into RAM (keep_alive=%s)",
+                        orchestrator.llm.model,
+                        orchestrator.llm.keep_alive,
+                    )
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning("Background Ollama warmup skipped: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=43200.0)
+        except TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await init_db()
@@ -69,6 +94,7 @@ async def lifespan(_app: FastAPI):
 
     stop_event = asyncio.Event()
     monitor_task = asyncio.create_task(_background_monitor_loop(stop_event))
+    warmup_task = asyncio.create_task(_ollama_keepwarm_loop(stop_event))
     logger.info(
         "ComputeGrid AI Control Plane started on port %d (topology=%s)", settings.port, settings.deployment_topology
     )
@@ -77,7 +103,8 @@ async def lifespan(_app: FastAPI):
     finally:
         stop_event.set()
         monitor_task.cancel()
-        await asyncio.gather(monitor_task, return_exceptions=True)
+        warmup_task.cancel()
+        await asyncio.gather(monitor_task, warmup_task, return_exceptions=True)
 
 
 app = FastAPI(
@@ -88,10 +115,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.cors_origins_list,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 # Mount REST API routers
@@ -187,8 +214,9 @@ if (STATIC_DIR / "assets").exists():
 async def serve_spa(full_path: str):
     if full_path.startswith("api/") or full_path.startswith("ws"):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
-    candidate = STATIC_DIR / full_path
-    if full_path and candidate.is_file():
+    static_root = STATIC_DIR.resolve()
+    candidate = (STATIC_DIR / full_path).resolve()
+    if full_path and candidate.is_relative_to(static_root) and candidate.is_file():
         return FileResponse(str(candidate))
     index_file = STATIC_DIR / "index.html"
     if index_file.exists():

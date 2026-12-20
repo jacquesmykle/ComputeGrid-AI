@@ -75,6 +75,22 @@ function JobStatusText({ status }: { status: JobInfo["status"] }) {
   );
 }
 
+function RtlAxisTick({ x, y, payload }: any) {
+  return (
+    <text
+      x={x}
+      y={Number(y) + 14}
+      textAnchor="middle"
+      fill="var(--muted)"
+      fontSize={13}
+      direction="rtl"
+      unicodeBidi="isolate"
+    >
+      {payload?.value}
+    </text>
+  );
+}
+
 function BenchmarkTooltip({ active, payload }: any) {
   if (!active || !payload?.length) return null;
   const row = payload[0]?.payload;
@@ -457,7 +473,7 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
                   <CartesianGrid vertical={false} stroke="var(--line)" strokeDasharray="3 4" />
                   <XAxis
                     dataKey="shortLabel"
-                    tick={{ fill: "var(--muted)", fontSize: 13 }}
+                    tick={<RtlAxisTick />}
                     axisLine={{ stroke: "var(--line)" }}
                     tickLine={false}
                     tickMargin={8}
