@@ -15,7 +15,7 @@
 - **Deterministic Operational Control Plane (`backend/app/engines/`):** Telemetry, chunk scheduling, `<1s` cooperative preemption, heartbeat failure recovery, power/cost accounting (`₪0.62/kWh`), Global Kill Switch (`השבתת חירום`), and immutable `PolicyAudit` logging are 100% deterministic code.
 - **Strategic AI Orchestrator (`backend/app/agent_orchestrator/`):** Connects to local **Ollama** (`http://127.0.0.1:11434`, `qwen2.5:7b`, configurable to `qwen2.5:14b` or `3b`) via structured tool calling, with an automatic resilient deterministic Hebrew fallback (`[מצב תכנון מקומי גיבוי]`) so tests and live demos never stall.
 - **Real Local ONNX Workers (`endpoint_agent/`):** Uses `fastembed` (`intfloat/multilingual-e5-small`, 384-dim normalized vectors) in 2-document micro-batches with `threading.Event` preemption checks and real `psutil` telemetry.
-- **Hebrew (RTL) Enterprise Dashboard (`frontend/` → `backend/static/`):** React + TypeScript + Tailwind CSS + Recharts + self-hosted `@fontsource/heebo` served from a **single inbound port (`TCP 8000`)** with **zero external CDN requests**.
+- **Hebrew (RTL) Enterprise Dashboard (`frontend/` → `backend/static/`):** React + TypeScript + Tailwind CSS + Recharts + self-hosted `@fontsource/heebo` with **zero external CDN requests** (served on `http://localhost:8000` in local dev, and over **HTTPS `TCP 443` + `wss://`** via Caddy on ESXi).
 
 ---
 
@@ -53,7 +53,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\stop_native_lab.ps1
    .\.venv\Scripts\python.exe scripts\package_esxi_bundle.py
    ```
 2. Follow [DEPLOY_ESXI_GUIDE.md](DEPLOY_ESXI_GUIDE.md) for:
-   - **Topology A (15-Min Fast-Start):** Single Ubuntu 24.04 VM (`16 vCPU`, `48 GB RAM`) running Docker Compose (`cg-backend` + 10 isolated worker containers) + host Ollama (`qwen2.5:7b`) exposed solely on `TCP 8000`.
+   - **Topology A (15-Min Fast-Start):** Single Ubuntu 24.04 VM (`16 vCPU`, `48 GB RAM`) running Docker Compose (`cg-proxy` Caddy HTTPS on `TCP 443` + `cg-backend` + 10 isolated worker containers) + host Ollama (`qwen2.5:7b`), accessible at `https://192-168-2-210.sslip.io` / `https://192.168.2.210.nip.io`.
    - **Topology B (Multi-VM Showcase):** Separate `cg-controller` VM + 8–10 cloned Ubuntu 24.04 endpoint VMs configured via `scripts/install_endpoint_vm.sh`.
 
 ---

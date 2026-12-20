@@ -32,12 +32,18 @@ if [ ! -f "backend/static/index.html" ] || [ ! -f "data/synthetic_docs.json" ]; 
   python3 scripts/prepare_offline_bundle.py
 fi
 
-# 3. Launch Control Plane + 10 isolated worker containers on single inbound port :8000
+# 3. Launch Caddy HTTPS Proxy (:443 / :80 -> :443) + Control Plane + 10 isolated worker containers
 echo "[INFO] Launching Docker Compose stack..."
 docker compose up -d --build
 
+VM_IP="${VM_LAN_IP:-$(hostname -I | awk '{print $1}')}"
+HTTPS_HOST="${HTTPS_DOMAIN:-${VM_IP//./-}.sslip.io}"
+ALT_HOST="${HTTPS_ALT_DOMAIN:-${VM_IP}.nip.io}"
+
 echo ""
 echo "=== ComputeGrid AI Topology A is LIVE ==="
-echo "Dashboard URL : http://$(hostname -I | awk '{print $1}'):8000"
-echo "Logs          : docker compose logs -f backend"
+echo "HTTPS Primary : https://${HTTPS_HOST}"
+echo "HTTPS Alt     : https://${ALT_HOST} (or https://${VM_IP})"
+echo "Export Root CA: docker cp cg-proxy:/data/caddy/pki/authorities/local/root.crt ./computegrid-root-ca.crt"
+echo "Logs          : docker compose logs -f proxy backend"
 echo "Stop          : docker compose down"

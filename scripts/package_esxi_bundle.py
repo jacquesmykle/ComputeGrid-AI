@@ -20,6 +20,7 @@ ARCHIVE_PATH = DIST_DIR / "computegrid_esxi_bundle.tar.gz"
 INCLUDE_ROOT_FILES = [
     ".env.example",
     ".gitignore",
+    "Caddyfile",
     "DEPLOY_ESXI_GUIDE.md",
     "Dockerfile.agent",
     "Dockerfile.backend",

@@ -1,0 +1,19 @@
+{
+	# Local air-gap-safe PKI for RFC 1918 lab hostnames (sslip.io / nip.io / LAN IP)
+	local_certs
+	# Fallback SNI when clients connect via bare LAN IP through Docker NAT
+	default_sni {$VM_LAN_IP:192.168.2.210}
+}
+
+{$HTTPS_DOMAIN:192-168-2-210.sslip.io}, {$HTTPS_ALT_DOMAIN:192.168.2.210.nip.io}, {$VM_LAN_IP:192.168.2.210} {
+	tls internal
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy backend:8000
+}

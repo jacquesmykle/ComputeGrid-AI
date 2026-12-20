@@ -3,7 +3,7 @@
 Target Hypervisor: **`192.168.2.201` (`ESXi S2 WZP222208G2` / `Mador430-ESX-lab`)**
 - **Hardware Capacity:** CPU-only bare-metal ESXi (`47.9 GHz CPU`, `127.66 GB RAM`, `1 TB Storage`)
 - **Network Access:** Remote access over organizational **FortiClient IPsec VPN**
-- **Single Inbound Port:** Entire application (Hebrew RTL Dashboard + REST API + WebSocket + Worker Command Channel) runs on **`TCP 8000`**.
+- **Inbound HTTPS Access:** Entire application (Hebrew RTL Dashboard + REST API + `wss://` WebSocket) is served on **`TCP 443` (HTTPS)** with automatic `TCP 80 → 443` redirect via Caddy (`cg-proxy`) using `sslip.io` / `nip.io` hostnames (`https://192-168-2-210.sslip.io` / `https://192.168.2.210.nip.io`). FastAPI (`cg-backend`) is bound to `127.0.0.1:8000` only.
 - **Security Note:** Never store ESXi or VM root passwords inside git-tracked files. Enter credentials interactively when connecting to the ESXi Web UI (`https://192.168.2.201/ui`) or SSH.
 
 ---
@@ -49,11 +49,12 @@ Environment="OLLAMA_HOST=0.0.0.0:11434"
 EOF
 sudo systemctl daemon-reload && sudo systemctl restart ollama
 
-# 3. Firewall: expose ONLY TCP 8000 (Dashboard/API/WS) + SSH 22; deny 11434 on external NIC!
+# 3. Firewall: expose ONLY HTTPS 443 (+ HTTP 80 -> 443 redirect) + SSH 22; deny 11434 on external NIC!
 EXT_IF=$(ip route show default | awk '{print $5}' | head -n1)
 sudo ufw default deny incoming
 sudo ufw allow 22/tcp
-sudo ufw allow 8000/tcp
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
 sudo ufw allow in on docker0 to any port 11434 proto tcp
 sudo ufw insert 1 deny in on "$EXT_IF" to any port 11434 proto tcp
 sudo ufw --force enable
@@ -64,7 +65,14 @@ sudo ufw --force enable
 cd ~/ComputeGrid
 cp .env.example .env
 bash scripts/start_vm_docker.sh
+
+# 5. (Optional, 1-time per presenter laptop) Export Caddy's PUBLIC Root CA cert for a zero-warning green padlock:
+docker cp cg-proxy:/data/caddy/pki/authorities/local/root.crt ~/computegrid-root-ca.crt
+# On Windows presenter PC (after copying computegrid-root-ca.crt):
+#   certutil -addstore -user Root computegrid-root-ca.crt
 ```
+
+> **Private IP TLS Note (`sslip.io` / `nip.io`):** Because `192.168.2.210` is a private RFC 1918 VPN address, Caddy uses its air-gap-safe `tls internal` Local Root CA to automatically mint TLS 1.3 leaf certificates for `192-168-2-210.sslip.io`, `192.168.2.210.nip.io`, and `192.168.2.210` (persisted in Docker volume `cg_caddy_data`). Importing the public Root CA cert once on a presenter laptop removes all browser certificate warnings.
 
 > **Transparency Note:** Topology A sets `DEPLOYMENT_TOPOLOGY=esxi_docker_single_host` so the dashboard transparently discloses that 10 Docker containers on a single host demonstrate real distributed scheduling, `<1s` preemption, and orchestration—not multiplying physical CPU cores.
 
@@ -97,7 +105,7 @@ This caches `intfloat/multilingual-e5-small` into `models_cache/`, generates `da
 
 ---
 
-## 5. Exact 7-Step Live Judge Demo Script (`http://<vm-ip>:8000`)
+## 5. Exact 7-Step Live Judge Demo Script (`https://192-168-2-210.sslip.io`)
 
 1. **מצב בסיס (Baseline):** Confirm 10 endpoints — 6 Green (`WS-01`..`WS-06`), 3 Orange (`WS-07` with critical shield, `WS-08`, `WS-09`), 1 Gray (`WS-10` `[סימולציה]`).
 2. **מטרה בעברית:** On **סקירה מרכזית**, click **טען תרחיש הדגמה (500 מסמכים)** and submit:

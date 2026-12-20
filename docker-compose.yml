@@ -1,5 +1,6 @@
 # ESXi Topology A (Fast-Start, Single Ubuntu 24.04 VM: 16 vCPU, 48 GB RAM)
-# Serves React RTL UI + REST API + WebSocket on a single inbound port TCP 8000.
+# Serves React RTL UI + REST API + WebSocket over HTTPS (TCP 443, HTTP 80 -> 443 redirect)
+# via Caddy reverse proxy (cg-proxy) in front of FastAPI (cg-backend, localhost-only :8000).
 # Connects to local Ollama (qwen2.5:7b) running on the Ubuntu VM host (127.0.0.1:11434).
 
 x-agent-common: &agent-common
@@ -19,13 +20,31 @@ x-agent-common: &agent-common
   restart: unless-stopped
 
 services:
+  proxy:
+    image: caddy:2.8-alpine
+    container_name: cg-proxy
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      HTTPS_DOMAIN: "${HTTPS_DOMAIN:-192-168-2-210.sslip.io}"
+      HTTPS_ALT_DOMAIN: "${HTTPS_ALT_DOMAIN:-192.168.2.210.nip.io}"
+      VM_LAN_IP: "${VM_LAN_IP:-192.168.2.210}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - cg_caddy_data:/data
+      - cg_caddy_config:/config
+    restart: unless-stopped
+
   backend:
     build:
       context: .
       dockerfile: Dockerfile.backend
     container_name: cg-backend
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -141,3 +160,5 @@ services:
 
 volumes:
   cg_sqlite_data:
+  cg_caddy_data:
+  cg_caddy_config:
