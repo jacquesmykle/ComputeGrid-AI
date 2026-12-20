@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,9 +14,7 @@ from backend.app.models import Node, PolicyAudit, SystemPolicyState, utcnow
 from backend.app.ws_hub import ws_hub
 
 WHITELISTED_TASK_TYPES = frozenset({"rag_embeddings", "doc_classification"})
-KILL_SWITCH_BLOCKED_ACTIONS = frozenset(
-    {"start_job", "dispatch_chunk", "reallocate_job", "sleep_node", "wake_node"}
-)
+KILL_SWITCH_BLOCKED_ACTIONS = frozenset({"start_job", "dispatch_chunk", "reallocate_job", "sleep_node", "wake_node"})
 
 
 @dataclass
@@ -24,7 +22,7 @@ class PolicyVerdict:
     approved: bool
     rule_name: str
     reason_he: str
-    audit_id: Optional[int] = None
+    audit_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,12 +58,12 @@ class PolicyEngine:
         self,
         session: AsyncSession,
         *,
-        max_cpu_percent: Optional[float] = None,
-        max_cluster_power_watts: Optional[float] = None,
+        max_cpu_percent: float | None = None,
+        max_cluster_power_watts: float | None = None,
         clear_power_cap: bool = False,
-        max_concurrent_chunks_per_node: Optional[int] = None,
-        tariff_ils_per_kwh: Optional[float] = None,
-        allow_real_os_sleep: Optional[bool] = None,
+        max_concurrent_chunks_per_node: int | None = None,
+        tariff_ils_per_kwh: float | None = None,
+        allow_real_os_sleep: bool | None = None,
         actor: str = "api_user",
     ) -> SystemPolicyState:
         state = await self.get_state(session)
@@ -163,8 +161,8 @@ class PolicyEngine:
         self,
         session: AsyncSession,
         action: str,
-        target_node_id: Optional[str] = None,
-        context: Optional[dict[str, Any]] = None,
+        target_node_id: str | None = None,
+        context: dict[str, Any] | None = None,
         actor: str = "ai_orchestrator",
     ) -> PolicyVerdict:
         """Evaluate an action deterministically and persist an immutable PolicyAudit entry."""
@@ -398,11 +396,11 @@ class PolicyEngine:
         *,
         actor: str,
         action: str,
-        target_node_id: Optional[str],
+        target_node_id: str | None,
         approved: bool,
         rule_name: str,
         reason_he: str,
-        context: Optional[dict[str, Any]] = None,
+        context: dict[str, Any] | None = None,
     ) -> PolicyAudit:
         audit = PolicyAudit(
             actor=actor,
@@ -423,11 +421,11 @@ class PolicyEngine:
         *,
         actor: str,
         action: str,
-        target_node_id: Optional[str],
+        target_node_id: str | None,
         approved: bool,
         rule_name: str,
         reason_he: str,
-        context: Optional[dict[str, Any]] = None,
+        context: dict[str, Any] | None = None,
     ) -> PolicyVerdict:
         audit = await self._record_audit(
             session,

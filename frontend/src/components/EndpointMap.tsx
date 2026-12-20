@@ -53,8 +53,10 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
   const [gridView, setGridView] = useState(false); // Reference defaults to aligned sortable table
   const [sortKey, setSortKey] = useState<SortKey>("node_id");
   const [sortAsc, setSortAsc] = useState(true);
-  const [detail, setDetail] = useState<NodeDetailResponse | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailState, setDetailState] = useState<{
+    nodeId: string | null;
+    data: NodeDetailResponse | null;
+  }>({ nodeId: null, data: null });
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const selectedNode = useMemo(
@@ -63,26 +65,22 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
   );
 
   useEffect(() => {
-    if (!selectedNodeId) {
-      setDetail(null);
-      return;
-    }
+    if (!selectedNodeId) return;
     let cancelled = false;
-    setLoadingDetail(true);
     onFetchNodeDetail(selectedNodeId)
       .then((res) => {
-        if (!cancelled) setDetail(res);
+        if (!cancelled) setDetailState({ nodeId: selectedNodeId, data: res });
       })
       .catch(() => {
-        if (!cancelled) setDetail(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingDetail(false);
+        if (!cancelled) setDetailState({ nodeId: selectedNodeId, data: null });
       });
     return () => {
       cancelled = true;
     };
   }, [selectedNodeId, nodes, onFetchNodeDetail]);
+
+  const detail = selectedNodeId && detailState.nodeId === selectedNodeId ? detailState.data : null;
+  const loadingDetail = Boolean(selectedNodeId && detailState.nodeId !== selectedNodeId);
 
   const counts = useMemo(() => {
     const c = { all: nodes.length, available: 0, user_active: 0, sleep: 0, processing: 0, offline: 0 };

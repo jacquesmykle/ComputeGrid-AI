@@ -29,6 +29,7 @@ def create_engine_for_url(database_url: str) -> AsyncEngine:
     )
 
     if database_url.startswith("sqlite"):
+
         @event.listens_for(eng.sync_engine, "connect")
         def _set_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:
             cursor = dbapi_connection.cursor()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Optional
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -33,7 +33,7 @@ logger = logging.getLogger("computegrid.orchestrator")
 FALLBACK_TAG = "[מצב תכנון מקומי גיבוי]"
 
 
-def parse_hebrew_goal(goal_text: str, explicit_docs: Optional[int], explicit_deadline: Optional[int]) -> tuple[int, int]:
+def parse_hebrew_goal(goal_text: str, explicit_docs: int | None, explicit_deadline: int | None) -> tuple[int, int]:
     """Extract document count and deadline in seconds from natural-language Hebrew goals."""
     docs = explicit_docs
     if docs is None:
@@ -59,7 +59,7 @@ class AIOrchestrator:
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
-        llm_client: Optional[OllamaClient] = None,
+        llm_client: OllamaClient | None = None,
     ) -> None:
         self._session_factory = session_factory or async_session_factory
         self.llm = llm_client or OllamaClient()
@@ -71,9 +71,7 @@ class AIOrchestrator:
             "ollama_url": self.llm.base_url,
             "ollama_model": self.llm.model,
             "active_mode": "ollama" if ollama_ok else "deterministic_fallback",
-            "active_label_he": (
-                f"Ollama מקומי ({self.llm.model})" if ollama_ok else "מצב תכנון מקומי גיבוי"
-            ),
+            "active_label_he": (f"Ollama מקומי ({self.llm.model})" if ollama_ok else "מצב תכנון מקומי גיבוי"),
         }
 
     async def _log(
@@ -84,12 +82,12 @@ class AIOrchestrator:
         observation_he: str,
         reasoning_he: str,
         decision_he: str,
-        tool_name: Optional[str] = None,
-        tool_args: Optional[dict[str, Any]] = None,
+        tool_name: str | None = None,
+        tool_args: dict[str, Any] | None = None,
         policy_verdict: str = "info",
         outcome_he: str = "",
         plan_changed: bool = False,
-        job_id: Optional[str] = None,
+        job_id: str | None = None,
         planner_mode: str = "deterministic_fallback",
     ) -> AgentLog:
         entry = AgentLog(
@@ -154,7 +152,7 @@ class AIOrchestrator:
         effective_cap = req.power_cap_watts if req.power_cap_watts is not None else policy.max_cluster_power_watts
 
         # Try local Ollama tool-calling loop first
-        created_job: Optional[dict[str, Any]] = None
+        created_job: dict[str, Any] | None = None
         if await self.llm.is_available():
             compact_snapshot = await tool_get_cluster_state_compact(session)
             prompt = (
@@ -197,9 +195,7 @@ class AIOrchestrator:
                 )
                 return res
 
-            llm_res = await self.llm.run_tool_loop(
-                prompt, _exec, max_steps=3, stop_after_tool="start_compute_job"
-            )
+            llm_res = await self.llm.run_tool_loop(prompt, _exec, max_steps=3, stop_after_tool="start_compute_job")
             if llm_res.used_ollama and created_job is not None:
                 await self._log(
                     session,
@@ -231,16 +227,12 @@ class AIOrchestrator:
         goal_text_he: str,
         doc_count: int,
         deadline_sec: int,
-        power_cap_watts: Optional[float],
+        power_cap_watts: float | None,
         priority: str,
     ) -> dict[str, Any]:
         state = await tool_get_cluster_state(session)
         nodes = state["nodes"]
-        eligible = [
-            n
-            for n in nodes
-            if n["status"] == "available" and not n["is_critical"]
-        ]
+        eligible = [n for n in nodes if n["status"] == "available" and not n["is_critical"]]
         # Rank strictly by efficiency (docs/Wh) descending — places WS-02/WS-03/WS-01/WS-04 above legacy WS-06
         eligible.sort(key=lambda n: n["efficiency_docs_per_wh"], reverse=True)
 
@@ -275,7 +267,7 @@ class AIOrchestrator:
         # Pick minimal high-efficiency subset that meets deadline & power cap (typically 4 efficient nodes,
         # intentionally excluding legacy inefficient WS-06 and keeping spare capacity or sleeping unused PCs)
         chosen: list[dict[str, Any]] = []
-        best_estimate: Optional[dict[str, Any]] = None
+        best_estimate: dict[str, Any] | None = None
         for k in range(1, len(eligible) + 1):
             subset = eligible[:k]
             # Avoid adding low-efficiency legacy tier unless strictly required to meet deadline
@@ -378,7 +370,9 @@ class AIOrchestrator:
             job_id=job_dict["id"] if job_dict else None,
             observation_he=f"שיגור משימת Embeddings מקומית (intfloat/multilingual-e5-small) עבור {doc_count} מסמכים.",
             reasoning_he=f"{FALLBACK_TAG} הפעלת העיבוד המבוזר באישור מנוע המדיניות על גבי {', '.join(chosen_ids)}.",
-            decision_he=f"התחלת משימה על {', '.join(chosen_ids)}." if start_res.get("ok") else "השיגור נחסם ע\"י מנוע המדיניות.",
+            decision_he=f"התחלת משימה על {', '.join(chosen_ids)}."
+            if start_res.get("ok")
+            else 'השיגור נחסם ע"י מנוע המדיניות.',
             tool_name="start_compute_job",
             tool_args={"doc_count": doc_count, "node_ids": chosen_ids, "deadline_sec": deadline_sec},
             policy_verdict=start_res.get("verdict", "approved" if start_res.get("ok") else "blocked"),
@@ -417,7 +411,9 @@ class AIOrchestrator:
         affected_node = payload.get("node_id", "לא ידוע")
         job_id = payload.get("job_id")
         if not job_id:
-            res = await session.execute(select(Job).where(Job.status == "running").order_by(Job.created_at.desc()).limit(1))
+            res = await session.execute(
+                select(Job).where(Job.status == "running").order_by(Job.created_at.desc()).limit(1)
+            )
             active_job = res.scalar_one_or_none()
             if active_job is None:
                 return
@@ -442,11 +438,7 @@ class AIOrchestrator:
             current_ids = []
 
         remaining_docs = max(0, active_job.total_docs - active_job.completed_docs)
-        latency_str = (
-            f" ({payload.get('controller_latency_ms', 0):.0f}ms)"
-            if event_type == "USER_RETURNED"
-            else ""
-        )
+        latency_str = f" ({payload.get('controller_latency_ms', 0):.0f}ms)" if event_type == "USER_RETURNED" else ""
         obs_he = (
             f"זוהתה חזרת משתמש לעמדה {affected_node}! העיבוד הופסק מיד{latency_str} והמקטע הוחזר לתור. נותרו {remaining_docs} מסמכים."
             if event_type == "USER_RETURNED"
@@ -508,7 +500,7 @@ class AIOrchestrator:
         standby_candidates.sort(key=lambda n: n["efficiency_docs_per_wh"], reverse=True)
 
         # Prefer waking WS-10 or adding available efficient node if capacity dropped below 4 or ETA risks deadline
-        replacement: Optional[dict[str, Any]] = None
+        replacement: dict[str, Any] | None = None
         policy = await policy_engine.get_state(session)
         for cand in standby_candidates:
             trial_ids = current_ids + [cand["node_id"]]
@@ -667,11 +659,7 @@ class AIOrchestrator:
             if llm_cap.used_ollama and shed_via_ollama:
                 return
 
-        sheddable = [
-            n
-            for n in nodes
-            if not n["is_critical"] and n["status"] in {"available", "processing"}
-        ]
+        sheddable = [n for n in nodes if not n["is_critical"] and n["status"] in {"available", "processing"}]
         # Shed lowest efficiency (docs/Wh) first (e.g., WS-06, WS-05, WS-04...)
         sheddable.sort(key=lambda n: (n["efficiency_docs_per_wh"], -n["estimated_watts"]))
 
@@ -771,7 +759,7 @@ class AIOrchestrator:
         )
         await tool_generate_efficiency_report(session, job_id=job_id)
 
-    async def get_final_report(self, session: AsyncSession, job_id: Optional[str] = None) -> FinalEfficiencyReport:
+    async def get_final_report(self, session: AsyncSession, job_id: str | None = None) -> FinalEfficiencyReport:
         return await tool_generate_efficiency_report(session, job_id=job_id)
 
 

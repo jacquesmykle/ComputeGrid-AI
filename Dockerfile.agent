@@ -7,10 +7,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     ONNX_INTRA_OP_THREADS=2
 
+RUN groupadd --gid 10001 appuser && \
+    useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
+
 COPY endpoint_agent/requirements.txt /app/endpoint_agent/requirements.txt
 RUN pip install --no-cache-dir -r /app/endpoint_agent/requirements.txt
 
-COPY endpoint_agent /app/endpoint_agent
-COPY config /app/config
+COPY --chown=appuser:appuser endpoint_agent /app/endpoint_agent
+COPY --chown=appuser:appuser config /app/config
+RUN mkdir -p /app/models_cache && chown -R appuser:appuser /app/models_cache
+
+USER appuser
 
 CMD ["python", "-m", "endpoint_agent.agent"]

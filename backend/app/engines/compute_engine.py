@@ -9,8 +9,8 @@ import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from datetime import UTC, timedelta
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.config import settings
 from backend.app.engines.energy_engine import energy_engine
 from backend.app.engines.policy_engine import policy_engine
-from backend.app.models import Chunk, Job, Node, SystemPolicyState, utcnow
+from backend.app.models import Chunk, Job, Node, utcnow
 from backend.app.ws_hub import ws_hub
 
 logger = logging.getLogger("computegrid.compute")
@@ -67,7 +67,7 @@ def serialize_job(job: Job) -> dict[str, Any]:
         assigned_ids = []
     progress = round((job.completed_docs / job.total_docs) * 100.0, 1) if job.total_docs > 0 else 0.0
     remaining_docs = max(0, job.total_docs - job.completed_docs)
-    eta_sec: Optional[float] = None
+    eta_sec: float | None = None
     if job.status == "running":
         if job.throughput_docs_per_sec > 0.1:
             eta_sec = round(remaining_docs / job.throughput_docs_per_sec, 1)
@@ -111,13 +111,13 @@ def serialize_job(job: Job) -> dict[str, Any]:
 
 class ComputeEngine:
     def __init__(self) -> None:
-        self._event_callback: Optional[OrchestratorEventCallback] = None
+        self._event_callback: OrchestratorEventCallback | None = None
         self._preempt_started_mono: dict[str, float] = {}
         self._dispatch_lock = asyncio.Lock()
         self._dataset_cache: list[dict[str, Any]] | None = None
         self.lab_epoch: int = 1
 
-    def set_orchestrator_callback(self, callback: Optional[OrchestratorEventCallback]) -> None:
+    def set_orchestrator_callback(self, callback: OrchestratorEventCallback | None) -> None:
         self._event_callback = callback
 
     def load_dataset(self) -> list[dict[str, Any]]:
@@ -225,25 +225,20 @@ class ComputeEngine:
         goal_text_he: str,
         task_type: str = "rag_embeddings",
         doc_count: int = 500,
-        node_ids: Optional[list[str]] = None,
+        node_ids: list[str] | None = None,
         deadline_sec: int = 90,
         priority: str = "normal",
-        power_cap_watts: Optional[float] = None,
+        power_cap_watts: float | None = None,
         planner_mode: str = "deterministic_fallback",
         actor: str = "ai_orchestrator",
-        chunk_size: Optional[int] = None,
-    ) -> tuple[Optional[Job], dict[str, Any]]:
+        chunk_size: int | None = None,
+    ) -> tuple[Job | None, dict[str, Any]]:
         """Validate via PolicyEngine, split into chunks, persist Job, and dispatch immediately."""
         all_nodes_res = await session.execute(select(Node))
         all_nodes = list(all_nodes_res.scalars().all())
-        nodes_by_id = {n.node_id: n for n in all_nodes}
 
         if not node_ids:
-            eligible = [
-                n
-                for n in all_nodes
-                if n.status == "available" and not n.is_critical
-            ]
+            eligible = [n for n in all_nodes if n.status == "available" and not n.is_critical]
             eligible.sort(key=lambda n: n.efficiency_docs_per_wh, reverse=True)
             node_ids = [n.node_id for n in eligible]
 
@@ -362,7 +357,7 @@ class ComputeEngine:
                 if not pending_chunks:
                     continue
 
-                for node, chunk in zip(candidates, pending_chunks):
+                for node, chunk in zip(candidates, pending_chunks, strict=False):
                     verdict = await policy_engine.evaluate(
                         session,
                         action="dispatch_chunk",
@@ -494,7 +489,14 @@ class ComputeEngine:
 
         elapsed_sec = max(
             0.5,
-            (now - (job.started_at.replace(tzinfo=timezone.utc) if job.started_at and job.started_at.tzinfo is None else (job.started_at or now))).total_seconds(),
+            (
+                now
+                - (
+                    job.started_at.replace(tzinfo=UTC)
+                    if job.started_at and job.started_at.tzinfo is None
+                    else (job.started_at or now)
+                )
+            ).total_seconds(),
         )
         job.throughput_docs_per_sec = round(job.completed_docs / elapsed_sec, 2)
 
@@ -505,7 +507,7 @@ class ComputeEngine:
         total_idle_fleet_watts = sum(n.idle_watts for n in all_nodes if n.status != "offline")
         # Unmanaged single workstation speed ~9 docs/s, while other 9 sit idle wasting idle watts
         unmanaged_duration_sec = max(elapsed_sec * 2.6, job.completed_docs / 9.0)
-        unmanaged_wh = ((total_idle_fleet_watts + 65.0) * (unmanaged_duration_sec / 3600.0))
+        unmanaged_wh = (total_idle_fleet_watts + 65.0) * (unmanaged_duration_sec / 3600.0)
         # Managed total cluster compute + active delta over same elapsed time
         managed_total_wh = max(
             job.energy_consumed_wh,
@@ -750,7 +752,7 @@ class ComputeEngine:
                 continue
             hb = node.last_heartbeat_at
             if hb.tzinfo is None:
-                hb = hb.replace(tzinfo=timezone.utc)
+                hb = hb.replace(tzinfo=UTC)
             if hb < cutoff:
                 timed_out.append(node.node_id)
 
@@ -978,7 +980,8 @@ class ComputeEngine:
 
     async def _safe_callback(self, event_type: str, payload: dict[str, Any]) -> None:
         try:
-            assert self._event_callback is not None
+            if self._event_callback is None:
+                return
             await self._event_callback(event_type, payload)
         except Exception as exc:
             logger.exception("Orchestrator event callback failed (%s): %s", event_type, exc)

@@ -31,11 +31,15 @@ export const NewJobDialog: React.FC<NewJobDialogProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    if (open) {
-      setValidationError(null);
-      window.setTimeout(() => textareaRef.current?.focus(), 30);
-    }
+    if (!open) return;
+    const timer = window.setTimeout(() => textareaRef.current?.focus(), 30);
+    return () => window.clearTimeout(timer);
   }, [open]);
+
+  const handleClose = () => {
+    setValidationError(null);
+    onClose();
+  };
 
   const handleLoadExample = () => {
     setGoalText(DEMO_DEFAULT_GOAL);
@@ -80,7 +84,7 @@ export const NewJobDialog: React.FC<NewJobDialogProps> = ({
     : planner.active_label_he;
 
   return (
-    <DialogShell open={open} onClose={onClose} title="משימה חדשה">
+    <DialogShell open={open} onClose={handleClose} title="משימה חדשה">
       <form onSubmit={handleSubmit} className="px-[24px] py-[22px]">
         {killSwitchActive && (
           <div
@@ -144,7 +148,7 @@ export const NewJobDialog: React.FC<NewJobDialogProps> = ({
         </div>
 
         <div className="mt-[25px] flex flex-wrap items-center justify-between gap-[9px]">
-          <Button variant="secondary" onClick={onClose} disabled={submitting}>
+          <Button variant="secondary" onClick={handleClose} disabled={submitting}>
             ביטול
           </Button>
           <Button

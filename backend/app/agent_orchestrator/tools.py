@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from datetime import timezone
-from typing import Any, Optional
+from datetime import UTC
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -104,8 +104,15 @@ OLLAMA_TOOLS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "node_id": {"type": "string", "description": "Target node ID (never critical WS-07 or user_active)."},
-                    "target_state": {"type": "string", "enum": ["sleep", "wake"], "description": "Desired power state."},
+                    "node_id": {
+                        "type": "string",
+                        "description": "Target node ID (never critical WS-07 or user_active).",
+                    },
+                    "target_state": {
+                        "type": "string",
+                        "enum": ["sleep", "wake"],
+                        "description": "Desired power state.",
+                    },
                     "reason": {"type": "string", "description": "Concise Hebrew justification."},
                 },
                 "required": ["node_id", "target_state", "reason"],
@@ -146,7 +153,9 @@ def topology_disclosure_text(topology: str) -> str:
 async def tool_get_cluster_state(session: AsyncSession) -> dict[str, Any]:
     nodes_res = await session.execute(select(Node).order_by(Node.node_id.asc()))
     nodes = list(nodes_res.scalars().all())
-    jobs_res = await session.execute(select(Job).where(Job.status.in_(["running", "queued"])).order_by(Job.created_at.desc()))
+    jobs_res = await session.execute(
+        select(Job).where(Job.status.in_(["running", "queued"])).order_by(Job.created_at.desc())
+    )
     active_jobs = list(jobs_res.scalars().all())
     policy = await policy_engine.get_state(session)
     power_summary = energy_engine.compute_cluster_power_summary(nodes)
@@ -171,7 +180,7 @@ async def tool_estimate_plan(
     doc_count: int,
     node_ids: list[str],
     deadline_sec: int,
-    power_cap_watts: Optional[float] = None,
+    power_cap_watts: float | None = None,
 ) -> dict[str, Any]:
     nodes_res = await session.execute(select(Node))
     all_nodes = {n.node_id: n for n in nodes_res.scalars().all()}
@@ -237,7 +246,7 @@ async def tool_start_compute_job(
     deadline_sec: int,
     priority: str = "normal",
     goal_text_he: str = "",
-    power_cap_watts: Optional[float] = None,
+    power_cap_watts: float | None = None,
     planner_mode: str = "deterministic_fallback",
 ) -> dict[str, Any]:
     job, verdict = await compute_engine.create_job(
@@ -293,7 +302,7 @@ async def tool_set_node_power_state(
 async def tool_generate_efficiency_report(
     session: AsyncSession,
     *,
-    job_id: Optional[str] = None,
+    job_id: str | None = None,
 ) -> FinalEfficiencyReport:
     if job_id:
         job = await session.get(Job, job_id)
@@ -353,9 +362,9 @@ async def tool_generate_efficiency_report(
     started = job.started_at or job.created_at
     ended = job.completed_at or utcnow()
     if started.tzinfo is None:
-        started = started.replace(tzinfo=timezone.utc)
+        started = started.replace(tzinfo=UTC)
     if ended.tzinfo is None:
-        ended = ended.replace(tzinfo=timezone.utc)
+        ended = ended.replace(tzinfo=UTC)
     duration_sec = round(max(0.5, (ended - started).total_seconds()), 2)
 
     try:
@@ -368,9 +377,7 @@ async def tool_generate_efficiency_report(
             nodes_used.append(n.node_id)
 
     savings_pct = (
-        round((job.energy_saved_wh / job.baseline_energy_wh) * 100.0, 1)
-        if job.baseline_energy_wh > 0
-        else 0.0
+        round((job.energy_saved_wh / job.baseline_energy_wh) * 100.0, 1) if job.baseline_energy_wh > 0 else 0.0
     )
 
     logs_res = await session.execute(
@@ -392,9 +399,7 @@ async def tool_generate_efficiency_report(
     )
 
     planner_label = (
-        f"Ollama מקומי ({settings.ollama_model})"
-        if job.planner_mode == "ollama"
-        else "מצב תכנון מקומי גיבוי"
+        f"Ollama מקומי ({settings.ollama_model})" if job.planner_mode == "ollama" else "מצב תכנון מקומי גיבוי"
     )
     exec_summary = (
         f"הושלם עיבוד מבוזר אמיתי (ONNX multilingual-e5-small) של {job.completed_docs}/{job.total_docs} "

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,8 +46,9 @@ class BenchmarkEngine:
         ai_subset = pool_6_sorted[: max(1, min(4, len(pool_6_sorted)))]
 
         fleet_idle_watts = sum(n.idle_watts for n in nodes)
-        user_active_watts = sum(n.idle_watts + (n.load_watts - n.idle_watts) * 0.28 for n in nodes if n.initial_state == "user_active")
-        sleep_baseline_watts = sum(n.sleep_watts for n in nodes if not n.is_critical and n.initial_state != "user_active")
+        user_active_watts = sum(
+            n.idle_watts + (n.load_watts - n.idle_watts) * 0.28 for n in nodes if n.initial_state == "user_active"
+        )
 
         # ---------------------------------------------------------------------
         # Mode 1: Unmanaged (ללא מערכת ניהול)
@@ -123,9 +125,7 @@ class BenchmarkEngine:
         ai_savings_pct = round(max(0.0, (1.0 - (ai_wh / max(unmanaged_wh, 0.001))) * 100.0), 1)
         ai_cost = round((ai_wh / 1000.0) * tariff, 5)
         preempt_ms = (
-            round(min(950.0, last_job.last_preemption_ms), 1)
-            if last_job and last_job.last_preemption_ms
-            else 210.0
+            round(min(950.0, last_job.last_preemption_ms), 1) if last_job and last_job.last_preemption_ms else 210.0
         )
 
         autonomous_ai = BenchmarkModeMetrics(

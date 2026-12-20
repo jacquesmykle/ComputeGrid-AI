@@ -45,9 +45,8 @@ def step_cache_onnx_model(cache_dir: Path) -> None:
             }
         ]
     )
-    assert res.completed and res.embedding_dim == 384 and res.avg_vector_norm > 0.5, (
-        f"Unexpected ONNX verification result: {res}"
-    )
+    if not (res.completed and res.embedding_dim == 384 and res.avg_vector_norm > 0.5):
+        raise RuntimeError(f"Unexpected ONNX verification result: {res}")
     print(
         f"      OK: verified real {res.embedding_dim}-dim vector "
         f"(norm={res.avg_vector_norm:.4f}, time={res.processing_time_ms:.0f}ms)"
@@ -56,8 +55,9 @@ def step_cache_onnx_model(cache_dir: Path) -> None:
 
 def step_generate_dataset(doc_count: int) -> None:
     print(f"[2/4] Generating {doc_count} synthetic Hebrew enterprise documents...")
-    from data.generate_dataset import generate_documents
     import json
+
+    from data.generate_dataset import generate_documents
 
     out_path = PROJECT_ROOT / "data" / "synthetic_docs.json"
     docs = generate_documents(count=doc_count, seed=42)
@@ -78,7 +78,8 @@ def step_build_frontend(skip_build: bool = False) -> None:
     if not (frontend_dir / "node_modules").exists():
         subprocess.run([npm_exe, "install", "--no-audit", "--no-fund"], cwd=frontend_dir, check=True)
     subprocess.run([npm_exe, "run", "build"], cwd=frontend_dir, check=True)
-    assert (static_dir / "index.html").exists(), "backend/static/index.html missing after build!"
+    if not (static_dir / "index.html").exists():
+        raise RuntimeError("backend/static/index.html missing after build!")
     print(f"      OK: built static bundle -> {static_dir}")
 
 

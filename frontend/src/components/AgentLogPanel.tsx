@@ -25,14 +25,10 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
   const [mode, setMode] = useState<"decisions" | "audits">("decisions");
   const [outcomeFilter, setOutcomeFilter] = useState<OutcomeFilter>("");
   const [query, setQuery] = useState("");
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(() => initialSelectedDecisionId ?? null);
 
   useEffect(() => {
     if (initialSelectedDecisionId != null) {
-      setMode("decisions");
-      setOutcomeFilter("");
-      setQuery("");
-      setSelectedId(initialSelectedDecisionId);
       onClearInitialSelection?.();
     }
   }, [initialSelectedDecisionId, onClearInitialSelection]);
@@ -84,25 +80,18 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
   }, [policyAudits, outcomeFilter, query]);
 
   const activeList = mode === "decisions" ? decisionItems : auditItems;
-
-  useEffect(() => {
-    if (activeList.length === 0) {
-      setSelectedId(null);
-      return;
-    }
-    if (!activeList.some((item) => item.entry.id === selectedId)) {
-      setSelectedId(activeList[0].entry.id);
-    }
-  }, [activeList, selectedId]);
+  const effectiveSelectedId = activeList.some((item) => item.entry.id === selectedId)
+    ? selectedId
+    : (activeList[0]?.entry.id ?? null);
 
   const selectedDecision =
     mode === "decisions"
-      ? decisionItems.find((d) => d.entry.id === selectedId) ?? decisionItems[0] ?? null
+      ? decisionItems.find((d) => d.entry.id === effectiveSelectedId) ?? decisionItems[0] ?? null
       : null;
 
   const selectedAudit =
     mode === "audits"
-      ? auditItems.find((a) => a.entry.id === selectedId) ?? auditItems[0] ?? null
+      ? auditItems.find((a) => a.entry.id === effectiveSelectedId) ?? auditItems[0] ?? null
       : null;
 
   const lastTimestamp =

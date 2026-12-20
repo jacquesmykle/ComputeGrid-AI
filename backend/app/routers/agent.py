@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
@@ -42,7 +42,7 @@ async def get_planner_status() -> dict[str, Any]:
 
 @router.get("/report", response_model=FinalEfficiencyReport)
 async def get_efficiency_report(
-    job_id: Optional[str] = Query(default=None),
+    job_id: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> FinalEfficiencyReport:
     return await orchestrator.get_final_report(db, job_id=job_id)

@@ -38,7 +38,9 @@ async def test_critical_node_ws07_blocks_sleep_and_compute(db_session: AsyncSess
     assert compute_verdict.rule_name == "CRITICAL_NODE_PROTECTED"
 
     # Verify both blocked attempts were written to immutable PolicyAudit
-    audits = list((await db_session.execute(select(PolicyAudit).where(PolicyAudit.target_node_id == "WS-07"))).scalars().all())
+    audits = list(
+        (await db_session.execute(select(PolicyAudit).where(PolicyAudit.target_node_id == "WS-07"))).scalars().all()
+    )
     assert len(audits) >= 2
     assert all(a.verdict == "blocked" for a in audits)
 

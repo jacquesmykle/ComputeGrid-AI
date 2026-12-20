@@ -52,7 +52,7 @@ async def _background_monitor_loop(stop_event: asyncio.Event) -> None:
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=settings.heartbeat_interval_sec)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
 
@@ -69,7 +69,9 @@ async def lifespan(_app: FastAPI):
 
     stop_event = asyncio.Event()
     monitor_task = asyncio.create_task(_background_monitor_loop(stop_event))
-    logger.info("ComputeGrid AI Control Plane started on port %d (topology=%s)", settings.port, settings.deployment_topology)
+    logger.info(
+        "ComputeGrid AI Control Plane started on port %d (topology=%s)", settings.port, settings.deployment_topology
+    )
     try:
         yield
     finally:
@@ -142,7 +144,7 @@ async def get_full_state(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
         "policy": PolicySettingsOut.model_validate(policy_state).model_dump(mode="json"),
         "nodes": [serialize_node(n) for n in all_nodes],
         "jobs": [serialize_job(j) for j in all_jobs],
-        "agent_logs": [AgentLogOut.model_validate(l).model_dump(mode="json") for l in logs],
+        "agent_logs": [AgentLogOut.model_validate(log_entry).model_dump(mode="json") for log_entry in logs],
         "policy_audits": [PolicyAuditOut.model_validate(a).model_dump(mode="json") for a in audits],
         "energy_snapshots": [EnergySnapshotOut.model_validate(s).model_dump(mode="json") for s in snaps],
         "latest_benchmark": latest_bench.model_dump(mode="json") if latest_bench else None,

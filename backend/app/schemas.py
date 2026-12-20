@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-
 
 NodeStatus = Literal["available", "processing", "user_active", "sleep", "offline", "error"]
 JobStatus = Literal["queued", "running", "completed", "cancelled", "failed"]
@@ -15,16 +14,16 @@ JobPriority = Literal["low", "normal", "high", "critical"]
 
 class NodeRegisterRequest(BaseModel):
     node_id: str
-    display_name_he: Optional[str] = None
-    cpu_cores: Optional[int] = None
-    ram_gb: Optional[int] = None
-    gpu_profile: Optional[str] = None
-    idle_watts: Optional[float] = None
-    load_watts: Optional[float] = None
-    sleep_watts: Optional[float] = None
-    efficiency_tier: Optional[str] = None
-    is_critical: Optional[bool] = None
-    initial_state: Optional[NodeStatus] = None
+    display_name_he: str | None = None
+    cpu_cores: int | None = None
+    ram_gb: int | None = None
+    gpu_profile: str | None = None
+    idle_watts: float | None = None
+    load_watts: float | None = None
+    sleep_watts: float | None = None
+    efficiency_tier: str | None = None
+    is_critical: bool | None = None
+    initial_state: NodeStatus | None = None
     power_mode_simulated: bool = True
 
 
@@ -32,10 +31,10 @@ class NodeHeartbeatRequest(BaseModel):
     cpu_percent: float = Field(ge=0.0, le=100.0)
     ram_percent: float = Field(ge=0.0, le=100.0)
     temperature_c: float = Field(default=38.0)
-    status: Optional[NodeStatus] = None
-    active_chunk_id: Optional[str] = None
+    status: NodeStatus | None = None
+    active_chunk_id: str | None = None
     power_mode_simulated: bool = True
-    host_cpu_percent: Optional[float] = None
+    host_cpu_percent: float | None = None
 
 
 class NodePowerRequest(BaseModel):
@@ -52,7 +51,7 @@ class NodeOut(BaseModel):
     initial_state: str
     cpu_cores: int
     ram_gb: int
-    gpu_profile: Optional[str]
+    gpu_profile: str | None
     idle_watts: float
     load_watts: float
     sleep_watts: float
@@ -65,13 +64,13 @@ class NodeOut(BaseModel):
     ram_percent: float
     estimated_watts: float
     temperature_c: float
-    active_chunk_id: Optional[str]
-    active_job_id: Optional[str]
+    active_chunk_id: str | None
+    active_job_id: str | None
     total_docs_processed: int
     total_energy_wh: float
-    measured_docs_per_sec: Optional[float]
+    measured_docs_per_sec: float | None
     connected: bool
-    last_heartbeat_at: Optional[datetime]
+    last_heartbeat_at: datetime | None
     updated_at: datetime
 
 
@@ -86,16 +85,16 @@ class ChunkOut(BaseModel):
     doc_count: int
     completed_docs_in_chunk: int
     status: str
-    assigned_node_id: Optional[str]
+    assigned_node_id: str | None
     embedding_dim: int
-    avg_vector_norm: Optional[float]
-    processing_time_ms: Optional[float]
+    avg_vector_norm: float | None
+    processing_time_ms: float | None
     energy_wh: float
-    preemption_latency_ms: Optional[float]
+    preemption_latency_ms: float | None
     attempts: int
-    error_message: Optional[str]
-    assigned_at: Optional[datetime]
-    completed_at: Optional[datetime]
+    error_message: str | None
+    assigned_at: datetime | None
+    completed_at: datetime | None
 
 
 class ChunkCompleteRequest(BaseModel):
@@ -104,7 +103,7 @@ class ChunkCompleteRequest(BaseModel):
     embedding_dim: int = 384
     avg_vector_norm: float = 1.0
     processing_time_ms: float
-    vector_checksum: Optional[str] = None
+    vector_checksum: str | None = None
 
 
 class ChunkPreemptedRequest(BaseModel):
@@ -119,10 +118,10 @@ class JobCreateRequest(BaseModel):
     goal_text_he: str = ""
     task_type: str = "rag_embeddings"
     doc_count: int = Field(default=500, ge=1, le=2000)
-    node_ids: Optional[list[str]] = None
+    node_ids: list[str] | None = None
     deadline_sec: int = Field(default=90, ge=10, le=3600)
     priority: JobPriority = "normal"
-    power_cap_watts: Optional[float] = None
+    power_cap_watts: float | None = None
 
 
 class JobPriorityUpdateRequest(BaseModel):
@@ -143,13 +142,13 @@ class JobOut(BaseModel):
     total_chunks: int
     completed_chunks: int
     deadline_sec: int
-    power_cap_watts: Optional[float]
+    power_cap_watts: float | None
     assigned_node_ids: list[str] = Field(default_factory=list)
     progress_percent: float = 0.0
-    eta_sec: Optional[float] = None
+    eta_sec: float | None = None
     disruptions_handled: int
     preemptions_count: int
-    last_preemption_ms: Optional[float]
+    last_preemption_ms: float | None
     human_interventions: int
     energy_consumed_wh: float
     baseline_energy_wh: float
@@ -159,17 +158,17 @@ class JobOut(BaseModel):
     throughput_docs_per_sec: float
     planner_mode: str
     created_at: datetime
-    started_at: Optional[datetime]
-    completed_at: Optional[datetime]
+    started_at: datetime | None
+    completed_at: datetime | None
 
 
 class GoalSubmitRequest(BaseModel):
     goal_text_he: str = Field(
         default="עבד 500 מסמכים, צור עבורם Embeddings, סיים את המשימה בזמן שהוגדר וצמצם ככל האפשר את צריכת החשמל, ללא פגיעה בעבודת המשתמשים."
     )
-    doc_count: Optional[int] = Field(default=None, ge=10, le=2000)
-    deadline_sec: Optional[int] = Field(default=None, ge=15, le=3600)
-    power_cap_watts: Optional[float] = None
+    doc_count: int | None = Field(default=None, ge=10, le=2000)
+    deadline_sec: int | None = Field(default=None, ge=15, le=3600)
+    power_cap_watts: float | None = None
     priority: JobPriority = "normal"
 
 
@@ -178,13 +177,13 @@ class AgentLogOut(BaseModel):
 
     id: int
     timestamp: datetime
-    job_id: Optional[str]
+    job_id: str | None
     event_type: str
     observation_he: str
     reasoning_he: str
     decision_he: str
-    tool_name: Optional[str]
-    tool_args_json: Optional[str]
+    tool_name: str | None
+    tool_args_json: str | None
     policy_verdict: str
     outcome_he: str
     plan_changed: bool
@@ -198,11 +197,11 @@ class PolicyAuditOut(BaseModel):
     timestamp: datetime
     actor: str
     action: str
-    target_node_id: Optional[str]
+    target_node_id: str | None
     verdict: str
     rule_name: str
     reason_he: str
-    context_json: Optional[str]
+    context_json: str | None
 
 
 class PolicySettingsOut(BaseModel):
@@ -210,7 +209,7 @@ class PolicySettingsOut(BaseModel):
 
     kill_switch_active: bool
     max_cpu_percent: float
-    max_cluster_power_watts: Optional[float]
+    max_cluster_power_watts: float | None
     max_concurrent_chunks_per_node: int
     tariff_ils_per_kwh: float
     allow_real_os_sleep: bool
@@ -218,12 +217,12 @@ class PolicySettingsOut(BaseModel):
 
 
 class PolicySettingsUpdateRequest(BaseModel):
-    max_cpu_percent: Optional[float] = Field(default=None, ge=10.0, le=100.0)
-    max_cluster_power_watts: Optional[float] = Field(default=None, ge=50.0, le=50000.0)
+    max_cpu_percent: float | None = Field(default=None, ge=10.0, le=100.0)
+    max_cluster_power_watts: float | None = Field(default=None, ge=50.0, le=50000.0)
     clear_power_cap: bool = False
-    max_concurrent_chunks_per_node: Optional[int] = Field(default=None, ge=1, le=4)
-    tariff_ils_per_kwh: Optional[float] = Field(default=None, ge=0.05, le=10.0)
-    allow_real_os_sleep: Optional[bool] = None
+    max_concurrent_chunks_per_node: int | None = Field(default=None, ge=1, le=4)
+    tariff_ils_per_kwh: float | None = Field(default=None, ge=0.05, le=10.0)
+    allow_real_os_sleep: bool | None = None
 
 
 class KillSwitchRequest(BaseModel):
@@ -327,7 +326,7 @@ class FinalEfficiencyReport(BaseModel):
     critical_nodes_protected: list[str]
     disruptions_handled: int
     preemptions_count: int
-    last_preemption_ms: Optional[float]
+    last_preemption_ms: float | None
     human_interventions: int
     energy_consumed_wh: float
     baseline_energy_wh: float

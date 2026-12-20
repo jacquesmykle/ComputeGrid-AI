@@ -107,7 +107,7 @@ async def test_ai_orchestrator_fallback_planning_replanning_and_completion(
 
     # 3. Simulate sudden power cap -> Orchestrator must shed nodes to stay under cap
     async with db_session_factory() as session:
-        await policy_engine.update_settings(db_session := session, max_cluster_power_watts=300.0)
+        await policy_engine.update_settings(session, max_cluster_power_watts=300.0)
     await orch.handle_event("POWER_CAP_CHANGED", {"max_cluster_power_watts": 300.0})
 
     # 4. Simulate JOB_COMPLETED -> idle non-critical nodes sleep, WS-07 stays protected, Final Report builds

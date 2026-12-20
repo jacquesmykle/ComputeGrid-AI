@@ -11,28 +11,53 @@ export function renderMixedHebrew(text: string): React.ReactNode {
   // Replace ASCII hyphen after single Hebrew prefixes (ו-, ב-, ל-, מ-, כ-, ש-) before numbers/Latin
   // with a Hebrew maqaf (־) so RTL bidi never flips "ו-41.0%" into "41.0%-ו".
   const normalized = text.replace(/(^|[\s(])([ובלמכשה])-(\d|[A-Za-z₪])/g, "$1$2־$3");
-  const pattern =
-    /(\b(?:WS-\d+|JOB-[A-Z0-9]+)\b|₪\d+(?:\.\d+)?|\b\d+(?:\.\d+)?\s?(?:W|Wh|kWh|docs\/s|docs\/Wh|ms|s|%)\b|[A-Za-z][A-Za-z0-9._:/-]*(?:\s+[A-Za-z0-9._:/-]+)*)/g;
-  const parts: React.ReactNode[] = [];
-  let lastIndex = 0;
+
+  // Strictly linear O(n) single-token scanner (zero nested/backtracking quantifiers for safe-regex compliance).
+  // Adjacent Latin/unit tokens separated by a single space are merged below so "RAG Embeddings" and "402 W" stay in one <bdi dir="ltr">.
+  const tokenPattern = /(?:₪\d[\d.]*|[A-Za-z][A-Za-z0-9._:/-]*|\d[\d.]*%?)/g;
+  const unitSet = new Set(["W", "Wh", "kWh", "docs/s", "docs/Wh", "ms", "s", "GB", "MB", "GPU", "CPU"]);
+
+  const ranges: Array<{ start: number; end: number; isNum: boolean }> = [];
   let match: RegExpExecArray | null;
-  let key = 0;
+  while ((match = tokenPattern.exec(normalized)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const tok = match[0];
+    const isNum = /^\d/.test(tok) && !tok.endsWith("%");
+    const prev = ranges[ranges.length - 1];
 
-  while ((match = pattern.exec(normalized)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(
-        <React.Fragment key={`t-${key++}`}>{normalized.slice(lastIndex, match.index)}</React.Fragment>
-      );
+    // Keep pure Hebrew-embedded standalone integers (like "4 עמדות") as plain RTL unless followed by a Latin unit or "%"
+    if (prev && normalized.slice(prev.end, start) === " ") {
+      if (prev.isNum && unitSet.has(tok)) {
+        prev.end = end;
+        prev.isNum = false;
+        continue;
+      }
+      if (!prev.isNum && !isNum) {
+        prev.end = end;
+        continue;
+      }
     }
-    parts.push(<Ltr key={`l-${key++}`}>{match[0]}</Ltr>);
-    lastIndex = match.index + match[0].length;
+    ranges.push({ start, end, isNum });
   }
 
-  if (lastIndex < normalized.length) {
-    parts.push(<React.Fragment key={`t-${key++}`}>{normalized.slice(lastIndex)}</React.Fragment>);
-  }
+  const finalRanges = ranges.filter((r) => !r.isNum);
+  if (finalRanges.length === 0) return normalized;
 
-  return parts.length > 0 ? parts : normalized;
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  let key = 0;
+  for (const r of finalRanges) {
+    if (r.start > cursor) {
+      parts.push(<React.Fragment key={`t-${key++}`}>{normalized.slice(cursor, r.start)}</React.Fragment>);
+    }
+    parts.push(<Ltr key={`l-${key++}`}>{normalized.slice(r.start, r.end)}</Ltr>);
+    cursor = r.end;
+  }
+  if (cursor < normalized.length) {
+    parts.push(<React.Fragment key={`t-${key}`}>{normalized.slice(cursor)}</React.Fragment>);
+  }
+  return parts;
 }
 
 export function nodeStatusMeta(status: NodeStatus): {
@@ -82,10 +107,14 @@ export function nodeStatusMeta(status: NodeStatus): {
 
 export function shortStationDisplayName(displayNameHe: string): string {
   // Cleanly strip redundant prefix/number suffix when shown next to WS-XX, keeping natural Hebrew department label
-  return displayNameHe
-    .replace(/^עמדת\s+/, "")
-    .replace(/\s+\d{2}(\s*\(קריטית\))?$/, "")
-    .trim() || displayNameHe;
+  return (
+    displayNameHe
+      .replace(/^עמדת\s+/, "")
+      .replace(/\(קריטית\)$/, "")
+      .trim()
+      .replace(/\s+\d{2}$/, "")
+      .trim() || displayNameHe
+  );
 }
 
 export function summarizeDecision(entry: AgentLogEntry): {

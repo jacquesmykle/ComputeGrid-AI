@@ -18,12 +18,12 @@ import json
 import logging
 import os
 import platform
+import shutil
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 import psutil
@@ -72,8 +72,8 @@ def read_host_temperature(cpu_percent: float) -> float:
                     for entry in entries:
                         if entry.current and entry.current > 10:
                             return round(float(entry.current), 1)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Host temperature sensors unavailable, falling back to modeled temp: %s", exc)
     return round(33.0 + (cpu_percent * 0.38), 1)
 
 
@@ -105,8 +105,8 @@ class EndpointAgent:
         self.allow_real_os_sleep = allow_real_os_sleep
 
         self.status: str = profile.get("initial_state", "available")
-        self.active_chunk_id: Optional[str] = None
-        self.active_job_id: Optional[str] = None
+        self.active_chunk_id: str | None = None
+        self.active_job_id: str | None = None
         self.power_mode_simulated: bool = not allow_real_os_sleep
 
         self._cancel_event = threading.Event()
@@ -165,7 +165,12 @@ class EndpointAgent:
                     self._last_known_epoch = int(data.get("lab_epoch", 0))
                     if data.get("status"):
                         self.status = data["status"]
-                    logger.info("[%s] Registered with controller (status=%s, epoch=%d)", self.node_id, self.status, self._last_known_epoch)
+                    logger.info(
+                        "[%s] Registered with controller (status=%s, epoch=%d)",
+                        self.node_id,
+                        self.status,
+                        self._last_known_epoch,
+                    )
                     return
             except Exception as exc:
                 logger.warning("[%s] Register retry in %.1fs: %s", self.node_id, backoff, exc)
@@ -188,7 +193,8 @@ class EndpointAgent:
                             break
                         try:
                             cmd = json.loads(raw)
-                        except Exception:
+                        except Exception as exc:
+                            logger.debug("[%s] Ignoring non-JSON WS command frame: %s", self.node_id, exc)
                             continue
                         await self._handle_command(client, cmd)
             except asyncio.CancelledError:
@@ -210,13 +216,18 @@ class EndpointAgent:
                         if h.status_code == 200:
                             epoch = int(h.json().get("lab_epoch", 0))
                             if epoch > self._last_known_epoch:
-                                logger.info("[%s] Lab reset detected (epoch %d -> %d); recovering!", self.node_id, self._last_known_epoch, epoch)
+                                logger.info(
+                                    "[%s] Lab reset detected (epoch %d -> %d); recovering!",
+                                    self.node_id,
+                                    self._last_known_epoch,
+                                    epoch,
+                                )
                                 self._last_known_epoch = epoch
                                 self._crashed = False
                                 self.status = self.profile.get("initial_state", "available")
                                 await self._register_with_retry(client)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("[%s] Health poll while offline failed: %s", self.node_id, exc)
                     await asyncio.sleep(self.heartbeat_interval)
                     continue
 
@@ -316,7 +327,9 @@ class EndpointAgent:
                 self.status = "available"
             self.active_chunk_id = None
             self.active_job_id = None
-            logger.info("[%s] Instant preemption triggered (reason=%s, status=%s)", self.node_id, cmd.get("reason"), self.status)
+            logger.info(
+                "[%s] Instant preemption triggered (reason=%s, status=%s)", self.node_id, cmd.get("reason"), self.status
+            )
         elif action == "SET_POWER_STATE":
             target = cmd.get("target_state", "available")
             if target == "sleep":
@@ -430,9 +443,13 @@ class EndpointAgent:
         logger.warning("[%s] Executing real OS sleep (ALLOW_REAL_OS_SLEEP=true, os=%s)", self.node_id, system)
         try:
             if system == "linux":
-                subprocess.Popen(["systemctl", "suspend"])
+                systemctl_bin = shutil.which("systemctl")
+                if systemctl_bin:
+                    subprocess.Popen([systemctl_bin, "suspend"])  # noqa: S603
             elif system == "windows":
-                subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+                rundll_bin = shutil.which("rundll32.exe")
+                if rundll_bin:
+                    subprocess.Popen([rundll_bin, "powrprof.dll,SetSuspendState", "0,1,0"])  # noqa: S603
         except Exception as exc:
             logger.error("[%s] Real OS sleep failed; falling back to simulated sleep: %s", self.node_id, exc)
             self.power_mode_simulated = True

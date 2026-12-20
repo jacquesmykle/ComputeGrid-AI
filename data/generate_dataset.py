@@ -81,7 +81,7 @@ QUARTERS = ["Q1-2026", "Q2-2026", "Q3-2026", "Q4-2026"]
 
 def generate_documents(count: int = 500, seed: int = 42) -> list[dict]:
     """Generate `count` deterministic synthetic Hebrew enterprise documents."""
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 - deterministic synthetic document fixture generation
     docs: list[dict] = []
 
     for idx in range(1, count + 1):

@@ -76,9 +76,7 @@ async def get_job_detail(job_id: str, db: AsyncSession = Depends(get_db)) -> dic
     job = await db.get(Job, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="המשימה לא נמצאה")
-    chunks_res = await db.execute(
-        select(Chunk).where(Chunk.job_id == job_id).order_by(Chunk.chunk_index.asc())
-    )
+    chunks_res = await db.execute(select(Chunk).where(Chunk.job_id == job_id).order_by(Chunk.chunk_index.asc()))
     chunks = [ChunkOut.model_validate(c).model_dump(mode="json") for c in chunks_res.scalars().all()]
     return {"job": serialize_job(job), "chunks": chunks}
 

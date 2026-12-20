@@ -31,9 +31,7 @@ async def get_energy_telemetry(
     summary = energy_engine.compute_cluster_power_summary(nodes)
     policy = await policy_engine.get_state(db)
 
-    snaps_res = await db.execute(
-        select(EnergySnapshot).order_by(EnergySnapshot.id.desc()).limit(limit)
-    )
+    snaps_res = await db.execute(select(EnergySnapshot).order_by(EnergySnapshot.id.desc()).limit(limit))
     snaps = list(snaps_res.scalars().all())
     snaps.reverse()
 

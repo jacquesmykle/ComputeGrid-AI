@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Awaitable, Optional
+from typing import Any
 
 import httpx
 
@@ -39,7 +40,7 @@ class LLMRunResult:
     model: str
     final_message_he: str
     traces: list[ToolExecutionTrace] = field(default_factory=list)
-    error: Optional[str] = None
+    error: str | None = None
 
 
 class OllamaClient:
@@ -47,10 +48,10 @@ class OllamaClient:
 
     def __init__(
         self,
-        base_url: Optional[str] = None,
-        model: Optional[str] = None,
-        timeout_sec: Optional[float] = None,
-        http_client: Optional[httpx.AsyncClient] = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout_sec: float | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = (base_url or settings.ollama_url).rstrip("/")
         self.model = model or settings.ollama_model
@@ -81,8 +82,8 @@ class OllamaClient:
         user_prompt_he: str,
         tool_executor: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
         max_steps: int = 6,
-        timeout_override_sec: Optional[float] = None,
-        stop_after_tool: Optional[str] = None,
+        timeout_override_sec: float | None = None,
+        stop_after_tool: str | None = None,
     ) -> LLMRunResult:
         """Run a multi-turn Ollama /api/chat tool-calling session; return used_ollama=False on failure."""
         if not await self.is_available():
@@ -106,7 +107,8 @@ class OllamaClient:
             client = httpx.AsyncClient(timeout=httpx.Timeout(effective_timeout, connect=2.0))
 
         try:
-            assert client is not None
+            if client is None:
+                raise RuntimeError("Ollama HTTP client failed to initialize")
             for _ in range(max_steps):
                 payload = {
                     "model": self.model,

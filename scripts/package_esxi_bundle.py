@@ -9,7 +9,6 @@ and strictly excludes `.env`, `.venv/`, `node_modules/`, `*.db*`, `logs/`, and c
 from __future__ import annotations
 
 import io
-import os
 import tarfile
 from pathlib import Path
 
@@ -113,7 +112,9 @@ def build_bundle() -> Path:
     print(f"Created air-gapped ESXi bundle: {ARCHIVE_PATH} ({file_count} files, {size_mb:.2f} MB)")
     print("\nDeploy to your ESXi Ubuntu VM in 2 commands:")
     print(f"  scp {ARCHIVE_PATH} <user>@<vm-ip>:~/")
-    print("  ssh <user>@<vm-ip> 'tar -xzf computegrid_esxi_bundle.tar.gz && cd ComputeGrid && bash scripts/start_vm_docker.sh'")
+    print(
+        "  ssh <user>@<vm-ip> 'tar -xzf computegrid_esxi_bundle.tar.gz && cd ComputeGrid && bash scripts/start_vm_docker.sh'"
+    )
     return ARCHIVE_PATH
 
 

@@ -6,12 +6,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app
 
+RUN groupadd --gid 10001 appuser && \
+    useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
+
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --no-cache-dir -r /app/backend/requirements.txt
 
-COPY backend /app/backend
-COPY config /app/config
-COPY data /app/data
+COPY --chown=appuser:appuser backend /app/backend
+COPY --chown=appuser:appuser config /app/config
+COPY --chown=appuser:appuser data /app/data
+RUN mkdir -p /app/db && chown -R appuser:appuser /app/db
+
+USER appuser
 
 EXPOSE 8000
 

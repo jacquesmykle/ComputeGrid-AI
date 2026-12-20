@@ -58,10 +58,6 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
   const [orgSim, setOrgSim] = useState<OrgScaleSimulationResponse | null>(null);
 
   useEffect(() => {
-    setTariffInput(policy.tariff_ils_per_kwh.toFixed(2));
-  }, [policy.tariff_ils_per_kwh]);
-
-  useEffect(() => {
     let cancelled = false;
     const timer = window.setTimeout(() => {
       onSimulateOrgScale({
@@ -169,7 +165,10 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
           <Button
             variant="secondary"
             icon={<Settings2 className="h-[18px] w-[18px]" />}
-            onClick={() => setTariffDialogOpen(true)}
+            onClick={() => {
+              setTariffInput(policy.tariff_ils_per_kwh.toFixed(2));
+              setTariffDialogOpen(true);
+            }}
           >
             תעריף חשמל
           </Button>

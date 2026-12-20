@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -35,7 +34,7 @@ class Settings(BaseSettings):
     # Deterministic Policy Defaults
     max_cpu_percent: float = 80.0
     max_concurrent_chunks_per_node: int = 1
-    max_cluster_power_watts: Optional[float] = None
+    max_cluster_power_watts: float | None = None
     allow_real_os_sleep: bool = False
 
     # Compute & Heartbeat

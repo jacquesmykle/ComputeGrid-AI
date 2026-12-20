@@ -117,7 +117,9 @@ export function useClusterSocket() {
   }, []);
 
   useEffect(() => {
-    refreshState();
+    const initialFetch = window.setTimeout(() => {
+      void refreshState();
+    }, 0);
 
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
@@ -203,6 +205,7 @@ export function useClusterSocket() {
     connect();
     return () => {
       disposed = true;
+      window.clearTimeout(initialFetch);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (pingTimer) window.clearInterval(pingTimer);
       ws?.close();

@@ -13,7 +13,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
@@ -91,8 +91,8 @@ class LocalEmbeddingWorker:
     def embed_chunk(
         self,
         documents: list[dict[str, Any]],
-        cancel_event: Optional[threading.Event] = None,
-        cancel_triggered_at_ref: Optional[list[float]] = None,
+        cancel_event: threading.Event | None = None,
+        cancel_triggered_at_ref: list[float] | None = None,
     ) -> ChunkExecutionResult:
         """Compute real 384-dim embeddings in 2-doc micro-batches, checking preemption between batches."""
         t_start = time.monotonic()
@@ -130,10 +130,7 @@ class LocalEmbeddingWorker:
 
             batch = documents[start : start + MICRO_BATCH_SIZE]
             # E5 models expect the "passage: " prefix for document corpus embeddings
-            passages = [
-                f"passage: {doc.get('title', '')}. {doc.get('content', '')}".strip()
-                for doc in batch
-            ]
+            passages = [f"passage: {doc.get('title', '')}. {doc.get('content', '')}".strip() for doc in batch]
             embeddings = list(model.embed(passages))
             for vec in embeddings:
                 arr = np.asarray(vec, dtype=np.float32)
@@ -178,7 +175,7 @@ class LocalEmbeddingWorker:
         )
 
     @staticmethod
-    def _calc_preempt_ms(cancel_triggered_at_ref: Optional[list[float]], fallback_t0: float) -> float:
+    def _calc_preempt_ms(cancel_triggered_at_ref: list[float] | None, fallback_t0: float) -> float:
         now = time.monotonic()
         t0 = cancel_triggered_at_ref[0] if cancel_triggered_at_ref else fallback_t0
         return round(max(1.0, (now - t0) * 1000.0), 2)

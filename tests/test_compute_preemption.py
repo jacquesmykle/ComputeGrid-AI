@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 import time
-from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -12,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.config import PROJECT_ROOT
 from backend.app.engines.compute_engine import compute_engine
-from backend.app.models import Chunk, Job, Node
+from backend.app.models import Chunk, Job
 from backend.app.ws_hub import ws_hub
 from endpoint_agent.worker import LocalEmbeddingWorker
 

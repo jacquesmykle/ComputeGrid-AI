@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta, timezone
+from datetime import UTC, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -96,10 +96,7 @@ async def get_node_detail(node_id: str, db: AsyncSession = Depends(get_db)) -> d
         raise HTTPException(status_code=404, detail="העמדה לא נמצאה")
 
     chunks_res = await db.execute(
-        select(Chunk)
-        .where(Chunk.assigned_node_id == node_id)
-        .order_by(Chunk.assigned_at.desc())
-        .limit(15)
+        select(Chunk).where(Chunk.assigned_node_id == node_id).order_by(Chunk.assigned_at.desc()).limit(15)
     )
     audits_res = await db.execute(
         select(PolicyAudit)
@@ -163,9 +160,7 @@ async def node_heartbeat(
         orphan = await db.get(Chunk, node.active_chunk_id)
         if orphan and orphan.status == "assigned" and orphan.assigned_at is not None:
             assigned_ts = (
-                orphan.assigned_at.replace(tzinfo=timezone.utc)
-                if orphan.assigned_at.tzinfo is None
-                else orphan.assigned_at
+                orphan.assigned_at.replace(tzinfo=UTC) if orphan.assigned_at.tzinfo is None else orphan.assigned_at
             )
             if (now - assigned_ts) > timedelta(seconds=4.0):
                 orphan.status = "pending"
