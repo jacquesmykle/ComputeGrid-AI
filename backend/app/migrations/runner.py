@@ -153,9 +153,13 @@ COLUMN_MIGRATIONS_002: list[tuple[str, str, str, str]] = [
 def _apply_sync_migrations(conn: Connection) -> list[str]:
     from backend.app import models  # noqa: F401
 
+    is_pg = conn.dialect.name.startswith("postgres")
+    if is_pg:
+        # Serialize concurrent startup + CLI upgrade calls cleanly inside PostgreSQL
+        conn.execute(text("SELECT pg_advisory_xact_lock(70422026)"))
+
     inspector = inspect(conn)
     existing_tables = set(inspector.get_table_names())
-    is_pg = conn.dialect.name.startswith("postgres")
 
     # 1. Create any missing tables first (including schema_migrations and new v2 tables)
     Base.metadata.create_all(bind=conn)

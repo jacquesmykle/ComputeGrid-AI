@@ -148,7 +148,6 @@ jobs:
             IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml pull backend proxy postgres redis prometheus
             IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml up -d --remove-orphans
             IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml up -d --force-recreate --no-deps proxy
-            docker exec cg-backend python -m backend.app.migrations.cli upgrade
           else
             IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml pull backend ws-01 proxy
             IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml up -d --remove-orphans
@@ -157,7 +156,7 @@ jobs:
           docker image prune -f
 
           HEALTH_OK=0
-          for i in $(seq 1 30); do
+          for i in $(seq 1 45); do
             if docker exec cg-backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)" >/dev/null 2>&1; then
               echo "Master deployment succeeded (${TARGET_SHA}, mode=${EFFECTIVE_MODE}) and cg-backend health check passed!"
               HEALTH_OK=1
@@ -170,6 +169,10 @@ jobs:
             echo "cg-backend health check failed after deploy!" >&2
             docker logs --tail 50 cg-backend >&2
             exit 1
+          fi
+
+          if [ "${EFFECTIVE_MODE}" = "master_two_site" ]; then
+            docker exec cg-backend python -m backend.app.migrations.cli upgrade
           fi
 
           # Roll out Site A and Site B VMs automatically when two-site mode & deploy key are configured

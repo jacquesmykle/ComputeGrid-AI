@@ -15,7 +15,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -143,11 +143,25 @@ async def import_sqlite_to_target(
                 valid_cols = dst_cols_by_tbl[tbl]
                 cols = [c for c in rows[0].keys() if c in valid_cols]
                 payload_rows = [{c: r[c] for c in cols} for r in rows]
-                if is_pg:
-                    stmt = pg_insert(table).values(payload_rows).on_conflict_do_nothing()
-                else:
-                    stmt = sqlite_insert(table).values(payload_rows).on_conflict_do_nothing()
-                await conn.execute(stmt)
+                batch_size = 500
+                for start in range(0, len(payload_rows), batch_size):
+                    chunk = payload_rows[start : start + batch_size]
+                    if is_pg:
+                        stmt = pg_insert(table).values(chunk).on_conflict_do_nothing()
+                    else:
+                        stmt = sqlite_insert(table).values(chunk).on_conflict_do_nothing()
+                    await conn.execute(stmt)
+
+                if is_pg and "id" in table.c and getattr(table.c.id.type, "python_type", None) is int:
+                    max_id = (await conn.execute(select(func.max(table.c.id)))).scalar_one_or_none()
+                    if isinstance(max_id, int) and max_id > 0:
+                        await conn.execute(
+                            text(
+                                "SELECT setval(pg_get_serial_sequence(:tbl, 'id'), :val, true) "
+                                "WHERE pg_get_serial_sequence(:tbl, 'id') IS NOT NULL"
+                            ),
+                            {"tbl": tbl, "val": max_id},
+                        )
 
         # Verify target row counts match source counts
         target_counts: dict[str, int] = {}
