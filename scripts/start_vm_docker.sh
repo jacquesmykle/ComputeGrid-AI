@@ -4,8 +4,8 @@
 #   single-host   (default — legacy docker-compose.yml rollback topology)
 #   two-site-demo (single-host 2-site demo with PG + Redis + Prometheus + isolated Site A/B networks)
 #   master        (VM 1: 192.168.2.210 Master VM — Caddy + FastAPI + PG + Redis + Prometheus + host Ollama)
-#   site-a        (VM 2: clean cg-site-a VM — Site A Gateway + 5 Site A endpoint containers)
-#   site-b        (VM 3: clean cg-site-b VM — Site B Gateway + 5 Site B endpoint containers)
+#   site-a        (VM 2: clean cg-site-a VM — Site A Gateway + 10 Site A endpoint containers)
+#   site-b        (VM 3: clean cg-site-b VM — Site B Gateway + 10 Site B endpoint containers)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -69,7 +69,7 @@ case "$MODE" in
       exit 1
     fi
     docker compose --env-file .env.site-a -f docker-compose.site.yml --profile site-a up -d --build
-    echo "[OK] Site A Gateway + 5 endpoints started."
+    echo "[OK] Site A Gateway + 10 endpoints started."
     ;;
   site-b)
     if [ ! -f ".env.site-b" ]; then
@@ -77,7 +77,7 @@ case "$MODE" in
       exit 1
     fi
     docker compose --env-file .env.site-b -f docker-compose.site.yml --profile site-b up -d --build
-    echo "[OK] Site B Gateway + 5 endpoints started."
+    echo "[OK] Site B Gateway + 10 endpoints started."
     ;;
   *)
     echo "[ERROR] Unknown mode '$MODE'. Use: single-host | two-site-demo | master | site-a | site-b" >&2

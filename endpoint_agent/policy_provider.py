@@ -5,9 +5,9 @@ Core security invariants:
   linked to its enrolled identity. Hardware, department text, activity patterns, an LLM, or self-declared
   registration fields can NEVER grant permission.
 - On shared PCs, all local and remote sessions are resolved; the strictest protection always wins.
-- Protected endpoints stay inert (no compute, no power actions, no learning, no model loading).
-- Energy-only endpoints (approved office/HR/logistics + weak hardware) may only locally shut down; never compute.
-- Compute-only endpoints (approved dev/graphics/analyst/researcher + capable hardware) may only offer compute;
+- Protected endpoints stay inert (no compute, no power actions, no learning, no model loading, no profiling).
+- Energy-only endpoints (approved office/HR/logistics + weak hardware) may only locally shut down/sleep; never compute.
+- Compute-only endpoints (approved dev/graphics/analyst/researcher + capable [medium/strong] hardware) may only offer compute;
   never auto-shutdown, suspend, or wake remotely.
 - Unknown, conflicting, expired, or mismatched inputs always resolve to `no_action` with a clear reason.
 """
@@ -21,10 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from endpoint_agent.models import (
+    DirectoryContext,
     HardwareClass,
     HardwareThresholds,
     LocalDecision,
     ManagedNodePolicy,
+    PerformanceTier,
     PolicyGroup,
     SessionInfo,
     utcnow,
@@ -66,8 +68,8 @@ def classify_hardware(
 ) -> HardwareClass:
     """Classify endpoint hardware consistently against configured thresholds.
 
-    Intermediate values (e.g., 4 cores + 16 GB RAM, or 5 cores + 12 GB RAM) return 'unknown'
-    so ambiguous machines never silently gain compute or shutdown permissions.
+    Returns backward-compatible HardwareClass: 'weak' | 'capable' | 'unknown'.
+    Both 'medium' and 'strong' tiers map to 'capable' so existing contracts stay intact.
     """
     th = thresholds or HardwareThresholds()
     if cpu_cores <= 0 or ram_gb <= 0:
@@ -76,6 +78,24 @@ def classify_hardware(
         return "weak"
     if cpu_cores >= th.capable_min_cpu_cores and ram_gb >= th.capable_min_ram_gb:
         return "capable"
+    return "unknown"
+
+
+def classify_performance_tier(
+    cpu_cores: float,
+    ram_gb: float,
+    thresholds: HardwareThresholds | None = None,
+) -> PerformanceTier:
+    """Classify endpoint into disjoint performance tiers: strong | medium | weak | unknown."""
+    th = thresholds or HardwareThresholds()
+    if cpu_cores <= 0 or ram_gb <= 0:
+        return "unknown"
+    if cpu_cores <= th.weak_max_cpu_cores and ram_gb <= th.weak_max_ram_gb:
+        return "weak"
+    if cpu_cores >= th.strong_min_cpu_cores and ram_gb >= th.strong_min_ram_gb:
+        return "strong"
+    if cpu_cores >= th.medium_min_cpu_cores and ram_gb >= th.medium_min_ram_gb:
+        return "medium"
     return "unknown"
 
 
@@ -96,15 +116,23 @@ class TrustedPolicyProvider(ABC):
 
 
 class DirectoryAdapterBoundary(TrustedPolicyProvider, ABC):
-    """Documented adapter boundary for organizational identity/MDM directories (AD / Entra ID / LDAP).
+    """Documented read-only, scoped, authenticated directory boundary (AD / Entra ID / LDAP / Lab Fixture).
 
-    Production deployments outside the lab implement this boundary by verifying signed policy assertions
-    bound to the endpoint's mTLS certificate SAN / enrolled device identity and resolving active OS session
-    principals against organizational security groups.
+    Implementations resolve organizational unit, role, mapped AD groups, endpoint class,
+    exclusions, data clearance, and security policy without ever allowing self-reported fields
+    or AI recommendations to elevate access.
     """
 
+    @abstractmethod
+    def get_directory_mode(self) -> str:
+        """Return active directory source mode label (e.g. 'synthetic_lab_fixture' or 'scoped_http_directory')."""
 
-class LocalInventoryPolicyProvider(TrustedPolicyProvider):
+    @abstractmethod
+    def resolve_directory_context(self, node_id: str, site_id: str | None = None) -> DirectoryContext | None:
+        """Return structured directory context for an enrolled endpoint identity, or None if unenrolled."""
+
+
+class LocalInventoryPolicyProvider(DirectoryAdapterBoundary):
     """Lab/file-backed trusted policy provider reading versioned `two_site_inventory.json` or legacy `lab_nodes.json`."""
 
     def __init__(self, inventory_path: Path) -> None:
@@ -120,12 +148,13 @@ class LocalInventoryPolicyProvider(TrustedPolicyProvider):
             return self._cached_raw
 
         raw = json.loads(self.inventory_path.read_text(encoding="utf-8"))
-        # Support legacy list-style `config/lab_nodes.json` transparently while marking it restricted by default
+        # Support legacy list-style `config/lab_nodes.json` transparently
         if isinstance(raw, list):
             normalized: dict[str, Any] = {
                 "schema_version": "legacy_1.0",
                 "policy_version": "legacy-lab-v1",
                 "valid_until_utc": "2028-12-31T23:59:59+00:00",
+                "directory_mode": "synthetic_lab_fixture",
                 "thresholds": {},
                 "sites": [
                     {
@@ -173,21 +202,34 @@ class LocalInventoryPolicyProvider(TrustedPolicyProvider):
         self._cached_mtime = mtime
         return raw
 
+    def get_directory_mode(self) -> str:
+        return str(self._load().get("directory_mode", "synthetic_lab_fixture"))
+
     def get_thresholds(self) -> HardwareThresholds:
         data = self._load()
         th = data.get("thresholds") or {}
         return HardwareThresholds(
             weak_max_cpu_cores=int(th.get("weak_max_cpu_cores", 4)),
             weak_max_ram_gb=int(th.get("weak_max_ram_gb", 8)),
+            medium_min_cpu_cores=int(th.get("medium_min_cpu_cores", 6)),
+            medium_min_ram_gb=int(th.get("medium_min_ram_gb", 16)),
+            strong_min_cpu_cores=int(th.get("strong_min_cpu_cores", 8)),
+            strong_min_ram_gb=int(th.get("strong_min_ram_gb", 16)),
             capable_min_cpu_cores=int(th.get("capable_min_cpu_cores", 6)),
             capable_min_ram_gb=int(th.get("capable_min_ram_gb", 16)),
+            reclaim_cooldown_sec=int(th.get("reclaim_cooldown_sec", 300)),
         )
 
     def get_policy_version(self) -> str:
         return str(self._load().get("policy_version", "unknown"))
 
+    def resolve_directory_context(self, node_id: str, site_id: str | None = None) -> DirectoryContext | None:
+        pol = self.get_node_policy(node_id, site_id)
+        return pol.directory_context if pol else None
+
     def get_node_policy(self, node_id: str, site_id: str | None = None) -> ManagedNodePolicy | None:
         data = self._load()
+        th = self.get_thresholds()
         sites_by_id = {s["site_id"]: s for s in data.get("sites", [])}
         valid_raw = data.get("valid_until_utc") or "2028-12-31T23:59:59+00:00"
         valid_until = datetime.fromisoformat(valid_raw.replace("Z", "+00:00"))
@@ -207,6 +249,45 @@ class LocalInventoryPolicyProvider(TrustedPolicyProvider):
                 if raw_group in {"protected", "energy_only", "compute_only", "unclassified"}
                 else "unclassified"
             )
+            cores = float(entry.get("cpu_cores", 0))
+            ram = float(entry.get("ram_gb", 0))
+            inferred_tier = classify_performance_tier(cores, ram, th)
+            raw_tier = str(entry.get("performance_tier", inferred_tier))
+            perf_tier: PerformanceTier = (
+                raw_tier  # type: ignore[assignment]
+                if raw_tier in {"strong", "medium", "weak", "unknown"}
+                else inferred_tier
+            )
+
+            dp = entry.get("directory_principal") or {}
+            is_crit = bool(entry.get("is_critical", False))
+            explicit_excl = bool(entry.get("explicit_exclusion", False))
+            clearance = str(entry.get("data_clearance", "restricted" if group == "protected" else "internal"))
+            allowed_wl = list(
+                dp.get("allowed_workloads")
+                if isinstance(dp.get("allowed_workloads"), list)
+                else (["rag_embeddings"] if group == "compute_only" else [])
+            )
+            ep_class = str(dp.get("endpoint_class", "critical" if is_crit else "normal"))
+            if ep_class not in {"normal", "operational", "critical"}:
+                ep_class = "normal"
+
+            dir_ctx = DirectoryContext(
+                ou=str(dp.get("ou", f"OU=Workstations,OU={entry_site},DC=lab,DC=computegrid,DC=local")),
+                org_role=str(entry.get("org_role", "unknown")),
+                ad_groups=[str(g) for g in dp.get("ad_groups", [])],
+                endpoint_class=ep_class,  # type: ignore[arg-type]
+                explicit_exclusion=explicit_excl or group == "protected" or is_crit,
+                data_clearance=clearance,
+                security_policy=str(dp.get("security_policy", "corp-default-v2")),
+                allowed_workloads=allowed_wl,
+                source_mode="synthetic_lab_fixture",
+            )
+
+            power_mode = str(entry.get("power_policy_mode", "off"))
+            if power_mode not in {"off", "sleep"}:
+                power_mode = "off"
+
             return ManagedNodePolicy(
                 node_id=node_id,
                 site_id=entry_site,
@@ -215,15 +296,23 @@ class LocalInventoryPolicyProvider(TrustedPolicyProvider):
                 org_role=str(entry.get("org_role", "unknown")),
                 policy_version=str(data.get("policy_version", "unknown")),
                 valid_until_utc=valid_until,
-                is_critical=bool(entry.get("is_critical", False)),
+                is_critical=is_crit,
                 protection_reason=entry.get("protection_reason"),
-                explicit_exclusion=bool(entry.get("explicit_exclusion", False)),
+                explicit_exclusion=explicit_excl,
                 allow_gpu_compute=bool(entry.get("allow_gpu_compute", False)),
                 local_consent_default=bool(entry.get("local_consent", True)),
                 approved_schedule=entry.get("approved_schedule"),
                 timezone=str(site_cfg.get("timezone", "Asia/Jerusalem")),
                 evening_window_start=str(site_cfg.get("evening_window_start", "18:00")),
                 evening_window_end=str(site_cfg.get("evening_window_end", "06:30")),
+                performance_tier=perf_tier,
+                initial_cohort=str(entry.get("initial_cohort", "unclassified")),
+                data_clearance=clearance,
+                power_policy_mode=power_mode,  # type: ignore[arg-type]
+                allowed_workloads=allowed_wl,
+                directory_context=dir_ctx,
+                initial_fault=dict(entry["initial_fault"]) if isinstance(entry.get("initial_fault"), dict) else None,
+                reclaim_cooldown_sec=th.reclaim_cooldown_sec,
                 raw_profile=dict(entry),
             )
         return None
@@ -241,7 +330,7 @@ def resolve_effective_group(
         return ("unclassified", None, "העמדה אינה רשומה במלאי המנוהל — אין הרשאה לפעולה.")
 
     # 1. Node-level protection checks
-    if policy.is_critical:
+    if policy.is_critical or (policy.directory_context and policy.directory_context.endpoint_class == "critical"):
         return (
             "protected",
             policy.protection_reason or "CRITICAL_OPERATIONS",
@@ -302,6 +391,7 @@ def evaluate_static_authorization(
             hardware_class=hardware_class,
             policy_version="none",
             confidence_band="insufficient",
+            operational_state="unknown",
             decided_at_utc=now,
         )
 
@@ -317,6 +407,7 @@ def evaluate_static_authorization(
             policy_version=policy.policy_version,
             confidence_band="insufficient",
             protection_reason=prot_reason or "PROTECTED_WORKSTATION",
+            operational_state="protected",
             decided_at_utc=now,
         )
 
@@ -329,6 +420,7 @@ def evaluate_static_authorization(
             hardware_class=hardware_class,
             policy_version=policy.policy_version,
             confidence_band="insufficient",
+            operational_state="unknown",
             decided_at_utc=now,
         )
 
@@ -341,6 +433,7 @@ def evaluate_static_authorization(
             hardware_class=hardware_class,
             policy_version=policy.policy_version,
             confidence_band="insufficient",
+            operational_state="unknown",
             decided_at_utc=now,
         )
 
@@ -354,6 +447,7 @@ def evaluate_static_authorization(
                 hardware_class=hardware_class,
                 policy_version=policy.policy_version,
                 confidence_band="insufficient",
+                operational_state="unknown",
                 decided_at_utc=now,
             )
         if hardware_class != "weak":
@@ -365,16 +459,19 @@ def evaluate_static_authorization(
                 hardware_class=hardware_class,
                 policy_version=policy.policy_version,
                 confidence_band="insufficient",
+                operational_state="unknown",
                 decided_at_utc=now,
             )
         return LocalDecision(
             action="local_shutdown",
             reason_code="ENERGY_ONLY_AUTHORIZED",
-            reason_he="מאושרת להערכת כיבוי מקומי מבוקר בלבד (ללא קבלת משימות עיבוד).",
+            reason_he="מאושרת להערכת כיבוי/שינה מקומית מבוקרת בלבד (ללא קבלת משימות עיבוד).",
             policy_group="energy_only",
             hardware_class="weak",
             policy_version=policy.policy_version,
             confidence_band="low",
+            operational_state="energy_saving",
+            energy_saving_substate="eligible",
             decided_at_utc=now,
         )
 
@@ -388,6 +485,7 @@ def evaluate_static_authorization(
                 hardware_class=hardware_class,
                 policy_version=policy.policy_version,
                 confidence_band="insufficient",
+                operational_state="unknown",
                 decided_at_utc=now,
             )
         if hardware_class != "capable":
@@ -399,6 +497,7 @@ def evaluate_static_authorization(
                 hardware_class=hardware_class,
                 policy_version=policy.policy_version,
                 confidence_band="insufficient",
+                operational_state="unknown",
                 decided_at_utc=now,
             )
         return LocalDecision(
@@ -409,6 +508,7 @@ def evaluate_static_authorization(
             hardware_class="capable",
             policy_version=policy.policy_version,
             confidence_band="low",
+            operational_state="compute_ready",
             decided_at_utc=now,
         )
 
@@ -420,5 +520,6 @@ def evaluate_static_authorization(
         hardware_class=hardware_class,
         policy_version=policy.policy_version,
         confidence_band="insufficient",
+        operational_state="unknown",
         decided_at_utc=now,
     )

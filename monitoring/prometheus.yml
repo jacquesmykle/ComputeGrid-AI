@@ -2,15 +2,11 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
+# Master exposes both Master control-plane metrics AND Site Gateway relayed metrics
+# (cg_gateway_relayed_*) pushed over the authenticated outbound WSS gateway uplinks,
+# so Site VMs require ZERO inbound Prometheus ports and ZERO dead scrape targets.
 scrape_configs:
   - job_name: computegrid-master
     metrics_path: /metrics
     static_configs:
       - targets: ["backend:8000"]
-
-  - job_name: computegrid-gateways
-    metrics_path: /metrics
-    static_configs:
-      - targets:
-          - "gateway-site-a:8101"
-          - "gateway-site-b:8102"

@@ -15,7 +15,7 @@ RUN pip install --no-cache-dir -r /app/endpoint_agent/requirements.txt
 
 COPY --chown=appuser:appuser endpoint_agent /app/endpoint_agent
 COPY --chown=appuser:appuser config /app/config
-RUN mkdir -p /app/models_cache && chown -R appuser:appuser /app/models_cache
+RUN mkdir -p /app/models_cache /app/agent_state && chown -R appuser:appuser /app/models_cache /app/agent_state
 
 USER appuser
 

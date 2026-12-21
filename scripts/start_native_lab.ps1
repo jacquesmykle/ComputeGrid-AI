@@ -3,7 +3,7 @@
     Starts the ComputeGrid AI local Windows development lab.
     Supports both:
       - `-Topology local_native` (legacy single-host: Master :8000 + 10 direct agents)
-      - `-Topology two_site_demo` (Master :8000 + Site A Gateway :8101 + Site B Gateway :8102 + 10 site-scoped agents)
+      - `-Topology two_site_demo` (Master :8000 + Site A Gateway :8101 + Site B Gateway :8102 + 20 site-scoped agents)
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\start_native_lab.ps1 -Topology two_site_demo
@@ -132,6 +132,7 @@ if ($Topology -eq "two_site_demo") {
         $env:GATEWAY_PORT = "$($gw.Port)"
         $env:MASTER_URL = "http://127.0.0.1:$Port"
         $env:GATEWAY_TOKEN = $gw.Token
+        $env:MAX_SITE_POWER_WATTS = "800"
         $env:INVENTORY_PATH = $InvPath
         $gOut = Join-Path $LogDir "gateway_$($gw.SiteId).stdout.log"
         $gErr = Join-Path $LogDir "gateway_$($gw.SiteId).stderr.log"
@@ -158,7 +159,7 @@ if ($Topology -eq "two_site_demo") {
         }
     }
 
-    Write-Host "Gateways SITE-A (:8101) & SITE-B (:8102) online! Launching 10 site-scoped endpoint agents..." -ForegroundColor Green
+    Write-Host "Gateways SITE-A (:8101) & SITE-B (:8102) online! Launching $($Inv.nodes.Count) site-scoped endpoint agents..." -ForegroundColor Green
     $env:LAB_NODES_PATH = $InvPath
     foreach ($node in $Inv.nodes) {
         $nid = $node.node_id

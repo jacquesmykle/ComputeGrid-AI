@@ -17,9 +17,58 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend-checks:
-    name: Backend, Gateway & Agent Lint, Security & Tests
+  frozen-frontend-guard:
+    name: Frozen Frontend Guard (Zero Edits to frontend/ & backend/static/)
     runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify frontend/ and backend/static/ tree hashes are byte-identical to frozen baseline
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          manifest = json.load(open("config/frozen_static_manifest.json", encoding="utf-8"))
+          actual_fe = subprocess.check_output(["git", "rev-parse", "HEAD:frontend"], text=True).strip()
+          actual_st = subprocess.check_output(["git", "rev-parse", "HEAD:backend/static"], text=True).strip()
+          assert actual_fe == manifest["tree_frontend"], f"frontend/ modified! {actual_fe} != {manifest['tree_frontend']}"
+          assert actual_st == manifest["tree_backend_static"], f"backend/static/ modified! {actual_st} != {manifest['tree_backend_static']}"
+          diff = subprocess.check_output(
+              ["git", "diff", manifest["base_commit"], "--", "frontend", "backend/static"],
+              text=True,
+          )
+          assert diff == "", f"Non-empty diff under frozen paths:\n{diff[:500]}"
+          print(f"OK: Frozen frontend verified (frontend={actual_fe}, backend/static={actual_st}).")
+          PY
+
+  backend-checks:
+    name: Backend, Gateway, Agent & Server-Agent Lint, Security & Tests (PG16 + Redis)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: computegrid_test
+          POSTGRES_USER: computegrid
+          POSTGRES_PASSWORD: ci_pg_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U computegrid -d computegrid_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -33,11 +82,16 @@ jobs:
             backend/requirements.txt
             endpoint_agent/requirements.txt
             site_gateway/requirements.txt
+            server_agent/requirements.txt
+            source_app/requirements.txt
 
       - name: Install dependencies and lint/security tools
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt -r endpoint_agent/requirements.txt -r site_gateway/requirements.txt ruff bandit pip-audit
+          pip install -r backend/requirements.txt -r endpoint_agent/requirements.txt -r site_gateway/requirements.txt -r server_agent/requirements.txt -r source_app/requirements.txt ruff bandit pip-audit
+
+      - name: Validate 20-PC inventory and Compose parity
+        run: python scripts/validate_inventory.py
 
       - name: Ruff lint check (style, bugs & security rules)
         run: ruff check .
@@ -46,10 +100,10 @@ jobs:
         run: ruff format --check .
 
       - name: Bandit static security scan
-        run: bandit -c pyproject.toml -r backend/app endpoint_agent site_gateway data scripts -ll
+        run: bandit -c pyproject.toml -r backend/app endpoint_agent site_gateway server_agent source_app data scripts -ll
 
       - name: Python dependency vulnerability audit
-        run: pip-audit -r backend/requirements.txt -r endpoint_agent/requirements.txt -r site_gateway/requirements.txt
+        run: pip-audit -r backend/requirements.txt -r endpoint_agent/requirements.txt -r site_gateway/requirements.txt -r server_agent/requirements.txt -r source_app/requirements.txt
 
       - name: Cache ONNX multilingual-e5-small model for CI tests
         uses: actions/cache@v4
@@ -57,19 +111,18 @@ jobs:
           path: models_cache
           key: onnx-e5-small-v1
 
-      - name: Run pytest suite
+      - name: Run full pytest suite (SQLite + PostgreSQL 16 + Linux AF_UNIX IPC)
         env:
           OLLAMA_URL: http://127.0.0.1:11434
           ALLOW_REAL_OS_SLEEP: "false"
           ALLOW_REAL_OS_SHUTDOWN: "false"
+          TEST_POSTGRES_URL: postgresql+asyncpg://computegrid:ci_pg_test_password@127.0.0.1:5432/computegrid_test
+          TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: python -m pytest -v
 
   frontend-checks:
-    name: Frontend Lint, Security & Build
+    name: Frozen Frontend Read-Only Lint & Disposable Build Check
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -81,19 +134,18 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: ESLint check (format, hooks & security rules)
-        run: npm run lint
-
-      - name: Production dependency vulnerability audit
-        run: npm audit --omit=dev --audit-level=high
-
-      - name: Verify production build
+      - name: Run frontend lint, audit & build in disposable /tmp copy (keeps repo static untouched)
         env:
           VITE_API_URL: /api
-        run: npm run build
+        run: |
+          rm -rf /tmp/frontend-ci-check /tmp/frontend-ci-dist
+          cp -a frontend /tmp/frontend-ci-check
+          cd /tmp/frontend-ci-check
+          npm ci
+          npm run lint
+          npm audit --omit=dev --audit-level=high
+          npx vite build --outDir /tmp/frontend-ci-dist --emptyOutDir
+          rm -rf /tmp/frontend-ci-check /tmp/frontend-ci-dist
 
   security-scan:
     name: Secret, Compose & Config Security Scan
@@ -102,7 +154,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Validate Docker Compose manifests
+      - name: Validate all Docker Compose manifests and 20-PC inventory
         env:
           POSTGRES_PASSWORD: ci-validation-placeholder
           AUTH_SECRET_KEY: ci-validation-placeholder
@@ -110,12 +162,16 @@ jobs:
           OPERATOR_PASSWORD: ci-validation-placeholder
           ADMIN_PASSWORD: ci-validation-placeholder
           GATEWAY_TOKENS_JSON: '{"SITE-A":"ci-a","SITE-B":"ci-b"}'
+          SERVER_AGENT_TOKENS_JSON: '{"srv-agent-01":"ci-sa"}'
+          SERVER_AGENT_TOKEN: ci-sa
+          SOURCE_APP_TOKEN: ci-src
           SITE_A_GATEWAY_TOKEN: ci-a
           SITE_B_GATEWAY_TOKEN: ci-b
           SITE_ID: SITE-A
           GATEWAY_TOKEN: ci-a
           ENDPOINT_TOKEN: ci-ep
         run: |
+          python3 scripts/validate_inventory.py
           docker compose -f docker-compose.yml config -q
           docker compose -f docker-compose.prod.yml config -q
           docker compose -f docker-compose.two-site-demo.yml config -q

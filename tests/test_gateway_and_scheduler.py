@@ -33,7 +33,14 @@ async def _seed_two_site(session: AsyncSession) -> None:
         n.connected = True
         n.connection_state = "connected"
         n.last_heartbeat_at = now
-        if n.policy_group == "compute_only" and n.hardware_class == "capable" and n.presence_state == "idle":
+        if n.active_faults_count == 0 and n.health_status != "unhealthy":
+            n.health_status = "healthy"
+        if (
+            n.policy_group == "compute_only"
+            and n.hardware_class == "capable"
+            and n.presence_state == "idle"
+            and n.health_status == "healthy"
+        ):
             n.offer_active = True
             n.offer_expires_at = now + timedelta(seconds=60)
             n.offered_cpu_cores = n.enforceable_cpu_cores
@@ -97,7 +104,7 @@ async def test_offer_gated_dispatch_site_disconnect_failover_and_site_locality(
     assert dispatched >= 1
     chunks = list((await db_session.execute(select(Chunk).where(Chunk.job_id == job_wait.id))).scalars().all())
     assigned_nodes = {c.assigned_node_id for c in chunks if c.assigned_node_id}
-    assert assigned_nodes.issubset({"WS-01", "WS-02"})
+    assert assigned_nodes.issubset({"WS-01", "WS-02", "WS-11", "WS-12", "WS-13", "WS-14"})
 
     # Now create a multi-site job, disconnect SITE-A -> failover moves pending work to SITE-B and counts outage once!
     job_multi, _ = await compute_engine.create_job(

@@ -48,10 +48,17 @@ class Settings(BaseSettings):
     admin_username: str = "admin"
     admin_password: str = ""
     admin_token: str = ""
+    # Independent scoped machine credentials (strictly separated from browser user accounts)
     # JSON mapping of site_id -> shared gateway token (e.g., {"SITE-A": "...", "SITE-B": "..."})
     gateway_tokens_json: str = "{}"
     endpoint_token: str = ""
-    lab_injectors_enabled: bool = True
+    # JSON mapping of server_agent_id -> scoped Server Agent token (e.g., {"SRV-AGENT-01": "..."})
+    server_agent_tokens_json: str = "{}"
+    server_agent_token: str = ""
+    # Only trust x-client-cert-cn when an internal reverse proxy proves mTLS via a configured shared secret
+    trusted_mtls_proxy_secret: str = ""
+    # Disabled by default outside explicitly configured lab deployments!
+    lab_injectors_enabled: bool = False
 
     # CORS allowlist (comma-separated origins; wildcard '*' is rejected to prevent credentialed reflection)
     cors_origins: str = (
@@ -71,11 +78,12 @@ class Settings(BaseSettings):
     max_cpu_percent: float = 80.0
     max_concurrent_chunks_per_node: int = 1
     max_cluster_power_watts: float | None = None
-    # Physical power flags kept strictly separate and disabled in Docker/ESXi lab/dev/CI
+    reclaim_cooldown_sec: int = 300
+    # Physical power flags kept strictly separate and HARD-DISABLED in lab/Docker/ESXi/dev/CI
     allow_real_os_sleep: bool = False
     allow_real_os_shutdown: bool = False
 
-    # Compute, Leases & Heartbeat Tuning
+    # Compute, Leases, Two-Phase Handshake & Heartbeat Tuning
     chunk_size_docs: int = 15
     heartbeat_interval_sec: float = 2.0
     heartbeat_timeout_sec: float = 6.0
@@ -83,6 +91,9 @@ class Settings(BaseSettings):
     chunk_ack_timeout_sec: float = 8.0
     chunk_lease_ttl_sec: float = 45.0
     offer_ttl_sec: float = 12.0
+    partial_reconcile_grace_sec: float = 1.5
+    lab_partition_max_sec: int = 600
+    health_check_ttl_sec: int = 60
 
     # Transparency / Topology disclosure
     # Allowed: local_native | esxi_docker_single_host | esxi_multi_vm | esxi_two_site | two_site_demo
@@ -105,6 +116,12 @@ class Settings(BaseSettings):
             return None
         return v
 
+    @field_validator("allow_real_os_sleep", "allow_real_os_shutdown", mode="before")
+    @classmethod
+    def _hard_disable_physical_power(cls, _v: object) -> bool:
+        # Binding safety guardrail: physical OS sleep & shutdown stay hard-disabled even if requested via env!
+        return False
+
     @property
     def is_gateway_topology(self) -> bool:
         return self.deployment_topology in GATEWAY_TOPOLOGIES
@@ -126,6 +143,19 @@ class Settings(BaseSettings):
             return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
         except Exception:
             return {}
+
+    @property
+    def server_agent_tokens(self) -> dict[str, str]:
+        tokens: dict[str, str] = {}
+        try:
+            parsed = json.loads(self.server_agent_tokens_json or "{}")
+            if isinstance(parsed, dict):
+                tokens.update({str(k): str(v) for k, v in parsed.items() if str(v)})
+        except Exception:
+            tokens = dict(tokens)
+        if self.server_agent_token:
+            tokens.setdefault("default", self.server_agent_token)
+        return tokens
 
     def resolve_path(self, raw: str) -> Path:
         p = Path(raw)

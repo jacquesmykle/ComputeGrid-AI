@@ -1,9 +1,8 @@
 """Honest 3-Mode Benchmark Engine — compares Unmanaged vs. Static Rules vs. ComputeGrid under identical rules.
 
 Integrity invariants:
-- Removes forced `rule_wh * 0.76` override and `min(950, ...)` latency cap.
-- Respects identical policy boundaries across all 3 modes (protected and energy_only nodes are never
-  assigned compute work in any valid comparison).
+- NEVER falls back to ineligible/protected/weak/unhealthy nodes (`nodes[:1]` fallback removed!).
+- Respects identical policy & health boundaries across all 3 modes.
 - Reports actual measured stop latency distributions (worker-local & end-to-end) with sample counts,
   and `None` / unmeasured when no measurement exists.
 - Clearly marks modeled comparisons as `is_modeled=True`.
@@ -45,12 +44,11 @@ class BenchmarkEngine:
         doc_count: int = 500,
         deadline_sec: int = 90,
     ) -> BenchmarkResponse:
-        """Compare Unmanaged, Static Rules, and ComputeGrid transparently without artificial floors/caps."""
+        """Compare Unmanaged, Static Rules, and ComputeGrid transparently without ineligible fallbacks."""
         nodes = list((await session.execute(select(Node).order_by(Node.node_id.asc()))).scalars().all())
         policy = await policy_engine.get_state(session)
         tariff = policy.tariff_ils_per_kwh
 
-        # Collect actual measured worker-local and end-to-end stop latencies from ChunkAttempt history
         att_res = await session.execute(select(ChunkAttempt))
         attempts = list(att_res.scalars().all())
         worker_lat_dist = compute_latency_distribution(
@@ -71,24 +69,83 @@ class BenchmarkEngine:
         def node_dps(n: Node) -> float:
             return n.measured_docs_per_sec or n.estimated_docs_per_sec
 
-        # Identical safety rules across all modes: ONLY compute_only capable non-protected nodes may compute!
+        # Identical safety rules across all modes: ONLY healthy, capable, compute_only, non-protected nodes!
         compute_donors = [
-            n for n in nodes if n.policy_group == "compute_only" and not n.is_critical and not n.protection_reason
+            n
+            for n in nodes
+            if n.policy_group == "compute_only"
+            and n.hardware_class == "capable"
+            and not n.is_critical
+            and not n.protection_reason
+            and n.health_status != "unhealthy"
+            and n.active_faults_count == 0
         ]
-        if not compute_donors:
-            compute_donors = [n for n in nodes if not n.is_critical and n.cpu_cores >= 6] or nodes[:1]
         donors_ranked = sorted(compute_donors, key=lambda n: n.efficiency_docs_per_wh, reverse=True)
 
         energy_only_nodes = [n for n in nodes if n.policy_group == "energy_only"]
         protected_nodes = [n for n in nodes if n.policy_group == "protected" or n.is_critical]
 
+        # If ZERO eligible compute donors exist, NEVER fall back to ineligible/protected/weak nodes!
+        if not donors_ranked:
+            empty_modes = [
+                BenchmarkModeMetrics(
+                    mode=m,  # type: ignore[arg-type]
+                    label_he=lbl,
+                    description_he="לא נמצאו עמדות עיבוד כשירות ובריאות להשוואה.",
+                    completion_time_sec=0.0,
+                    throughput_docs_per_sec=0.0,
+                    resource_utilization_pct=0.0,
+                    user_return_response_ms=worker_lat_dist.p50_ms if m == "autonomous_ai" else None,
+                    energy_per_job_wh=0.0,
+                    net_energy_savings_pct=0.0,
+                    cost_per_job_ils=0.0,
+                    human_interventions=0,
+                    is_modeled=True,
+                )
+                for m, lbl in (
+                    ("unmanaged", "ללא ניהול (אין עמדות כשירות)"),
+                    ("rule_based", "אוטומציה סטטית (אין עמדות כשירות)"),
+                    ("autonomous_ai", "ComputeGrid (אין עמדות כשירות)"),
+                )
+            ]
+            summary_he = "לא ניתן להריץ השוואת ביצועים: אין כעת עמדות compute_only כשירות ובריאות באשכול."
+            run_row = BenchmarkRun(
+                doc_count=doc_count,
+                deadline_sec=deadline_sec,
+                tariff_ils=tariff,
+                results_json=json.dumps(
+                    {
+                        "modes": [m.model_dump() for m in empty_modes],
+                        "summary_he": summary_he,
+                        "measured_worker_stop_latency": worker_lat_dist.model_dump(),
+                        "measured_end_to_end_stop_latency": e2e_lat_dist.model_dump(),
+                    },
+                    ensure_ascii=False,
+                ),
+                source="no_eligible_donors",
+            )
+            session.add(run_row)
+            await session.commit()
+            await session.refresh(run_row)
+            return BenchmarkResponse(
+                id=run_row.id,
+                created_at=run_row.created_at,
+                doc_count=doc_count,
+                deadline_sec=deadline_sec,
+                tariff_ils=tariff,
+                source="no_eligible_donors",
+                is_modeled=True,
+                measured_worker_stop_latency=worker_lat_dist,
+                measured_end_to_end_stop_latency=e2e_lat_dist,
+                modes=empty_modes,
+                summary_he=summary_he,
+            )
+
         protected_watts = sum(n.idle_watts + (n.load_watts - n.idle_watts) * 0.25 for n in protected_nodes)
         energy_only_awake_watts = sum(n.idle_watts for n in energy_only_nodes)
         energy_only_off_watts = sum(n.off_watts for n in energy_only_nodes)
 
-        # ------------------------------------------------------------------
         # Mode 1: Unmanaged — single donor runs sequentially while other PCs remain awake at idle
-        # ------------------------------------------------------------------
         single_donor = donors_ranked[0]
         unmanaged_dps = max(1.0, node_dps(single_donor))
         unmanaged_time_sec = round(doc_count / unmanaged_dps, 1)
@@ -118,9 +175,7 @@ class BenchmarkEngine:
             is_modeled=True,
         )
 
-        # ------------------------------------------------------------------
-        # Mode 2: Static Rules — fixed static assignment across all compute donors, no local evening shutdown
-        # ------------------------------------------------------------------
+        # Mode 2: Static Rules
         rule_dps = max(1.0, sum(node_dps(n) for n in donors_ranked) * 0.72)
         rule_time_sec = round(doc_count / rule_dps, 1)
         rule_compute_watts = sum(n.idle_watts + (n.load_watts - n.idle_watts) * 0.76 for n in donors_ranked)
@@ -144,24 +199,20 @@ class BenchmarkEngine:
             is_modeled=True,
         )
 
-        # ------------------------------------------------------------------
-        # Mode 3: ComputeGrid (Endpoint-owned policy + efficiency-ranked donors + local weak-PC shutdown)
-        # NO forced 0.76x floor, NO forced 950ms latency cap!
-        # ------------------------------------------------------------------
-        cg_subset = donors_ranked[: max(1, min(4, len(donors_ranked)))]
+        # Mode 3: ComputeGrid (Endpoint-owned policy + efficiency-ranked healthy donors + local weak-PC shutdown)
+        cg_subset = donors_ranked[: max(1, min(6, len(donors_ranked)))]
         cg_dps = max(1.0, sum(node_dps(n) for n in cg_subset) * 0.82)
         if last_job and last_job.throughput_docs_per_sec > 1.0 and last_job.status == "completed":
             cg_dps = round((cg_dps * 0.5) + (last_job.throughput_docs_per_sec * 0.5), 2)
         cg_time_sec = round(doc_count / cg_dps, 1)
         cg_compute_watts = sum(n.idle_watts + (n.load_watts - n.idle_watts) * 0.76 for n in cg_subset)
         unused_donors_idle = sum(n.idle_watts for n in donors_ranked[len(cg_subset) :])
-        # Energy-only weak PCs apply their own local shutdown in evening window; compute donors stay on (never auto-slept)
         cg_total_watts = cg_compute_watts + unused_donors_idle + energy_only_off_watts + protected_watts
         cg_wh = round(cg_total_watts * (cg_time_sec / 3600.0), 3)
         cg_savings_pct = round(((unmanaged_wh - cg_wh) / max(unmanaged_wh, 0.001)) * 100.0, 1)
         cg_cost = round((cg_wh / 1000.0) * tariff, 5)
 
-        measured_stop_p50 = worker_lat_dist.p50_ms  # None if unmeasured!
+        measured_stop_p50 = worker_lat_dist.p50_ms
 
         autonomous_ai = BenchmarkModeMetrics(
             mode="autonomous_ai",
@@ -186,7 +237,7 @@ class BenchmarkEngine:
             else "טרם נמדדו אירועי עצירת משתמש (לא נמדד)."
         )
         summary_he = (
-            f"השוואת מודל תחת כללי הגנה זהים ({doc_count} מסמכים): ComputeGrid משלים פי {speedup} מהר יותר ממצב ללא ניהול, "
+            f"השוואת מודל תחת כללי הגנה זהים ({doc_count} מסמכים, {len(donors_ranked)} תורמות בריאות): ComputeGrid משלים פי {speedup} מהר יותר ממצב ללא ניהול, "
             f"שינוי אנרגיה של {cg_savings_pct:+.1f}% לעומת בסיס לא מנוהל ({cg_wh:.2f}Wh מול {rule_wh:.2f}Wh באוטומציה סטטית). "
             f"{lat_text}"
         )

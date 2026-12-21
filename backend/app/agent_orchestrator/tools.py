@@ -15,7 +15,7 @@ from backend.app.engines.benchmark_engine import compute_latency_distribution
 from backend.app.engines.compute_engine import compute_engine, serialize_job, serialize_node, serialize_site
 from backend.app.engines.energy_engine import energy_engine
 from backend.app.engines.policy_engine import policy_engine
-from backend.app.engines.scheduler import select_and_rank_targets
+from backend.app.engines.scheduler import effective_allocatable_cores, select_and_rank_targets
 from backend.app.models import (
     AgentLog,
     ChunkAttempt,
@@ -330,8 +330,14 @@ async def tool_generate_efficiency_report(
     if job_id:
         job = await session.get(Job, job_id)
     else:
-        res = await session.execute(select(Job).order_by(Job.created_at.desc()).limit(1))
+        # Prefer latest rag_embeddings job for legacy document report compatibility, falling back to latest job
+        res = await session.execute(
+            select(Job).where(Job.task_type == "rag_embeddings").order_by(Job.created_at.desc()).limit(1)
+        )
         job = res.scalar_one_or_none()
+        if job is None:
+            res = await session.execute(select(Job).order_by(Job.created_at.desc()).limit(1))
+            job = res.scalar_one_or_none()
 
     nodes_query = select(Node).order_by(Node.node_id.asc())
     if site_scope != "ALL":
@@ -577,17 +583,29 @@ async def tool_get_cluster_state_compact(session: AsyncSession) -> dict[str, Any
     return {
         "watts": round(power_summary["actual_watts"]),
         "cap_w": policy.max_cluster_power_watts,
-        "sites": [{"id": s.site_id, "up": s.gateway_connected, "cap_w": s.max_power_watts} for s in sites],
+        "sites": [
+            {
+                "id": s.site_id,
+                "up": s.gateway_connected and not s.lab_partitioned,
+                "cap_w": s.max_power_watts,
+            }
+            for s in sites
+        ],
         "eligible_compute_nodes": [
             {
                 "id": n.node_id,
                 "site": n.site_id,
+                "tier": n.performance_tier,
                 "offer": n.offer_active,
                 "docs_wh": round(n.efficiency_docs_per_wh),
-                "offered_c": n.offered_cpu_cores,
+                "alloc_c": effective_allocatable_cores(n),
             }
             for n in nodes
-            if n.policy_group == "compute_only" and not n.is_critical and not n.protection_reason
+            if n.policy_group == "compute_only"
+            and not n.is_critical
+            and not n.protection_reason
+            and n.health_status != "unhealthy"
+            and n.active_faults_count == 0
         ],
         "running_jobs": [
             {

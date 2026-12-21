@@ -33,11 +33,12 @@ class GatewaySettings(BaseSettings):
         default=str(PROJECT_ROOT / "config" / "two_site_inventory.json"),
         validation_alias=AliasChoices("site_inventory_path", "inventory_path"),
     )
-    max_site_power_watts: float = 450.0
+    max_site_power_watts: float = 800.0
     max_buffer_events: int = 500
     event_ttl_sec: float = 30.0
     offer_ttl_sec: float = 12.0
     master_reconnect_max_sec: float = 10.0
+    metrics_relay_interval_sec: float = 5.0
 
     tls_ca_cert: str = ""
     tls_client_cert: str = ""
@@ -47,7 +48,7 @@ class GatewaySettings(BaseSettings):
     @classmethod
     def _default_power_if_empty(cls, v: object) -> object:
         if v == "" or v is None:
-            return 450.0
+            return 800.0
         return v
 
     def resolve_path(self, raw: str) -> Path:

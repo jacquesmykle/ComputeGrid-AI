@@ -130,7 +130,16 @@ async def test_persistent_interval_accounting_tariff_locking_and_outage_coverage
     _, factory = finance_client
 
     async with factory() as session:
-        # Put WS-05 into simulated_off so interval 1 records genuine shutdown savings at ₪0.62
+        # Freshly seeded disconnected nodes MUST report 0% coverage (never invent 100% coverage without telemetry!)
+        snap_init = await energy_engine.record_snapshot(session, interval_sec=60.0)
+        assert snap_init.coverage_pct == 0.0
+
+        # Mark fleet connected and put WS-05 into simulated_off so interval records genuine shutdown savings at ₪0.62
+        from sqlalchemy import select
+
+        for n in (await session.execute(select(Node))).scalars().all():
+            n.connected = True
+            n.connection_state = "connected"
         ws05 = await session.get(Node, "WS-05")
         assert ws05 is not None
         ws05.power_state = "simulated_off"
