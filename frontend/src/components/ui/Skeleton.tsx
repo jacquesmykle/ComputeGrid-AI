@@ -8,76 +8,70 @@ export const SkeletonBar: React.FC<{ className?: string }> = ({ className = "" }
 );
 
 export const DashboardSkeleton: React.FC = () => (
-  <div aria-label="טוען נתוני אשכול" className="pb-10">
-    {/* Page Heading Skeleton */}
-    <div className="cg-title-row">
-      <div className="space-y-2.5">
-        <SkeletonBar className="h-9 w-52" />
-        <SkeletonBar className="h-4 w-44" />
-      </div>
-      <SkeletonBar className="h-10 w-36 rounded-[8px]" />
-    </div>
+  <div aria-label="טוען נתוני אשכול" className="cg-page">
+    <div className="cg-page-scroll">
+      <div className="cg-wrap space-y-4">
+        <div className="cg-panel flex items-center justify-between gap-4 px-5 py-3">
+          <SkeletonBar className="h-4 w-72" />
+          <SkeletonBar className="h-4 w-64" />
+        </div>
 
-    {/* Top Asymmetric Split Skeleton */}
-    <div className="cg-split">
-      <div className="cg-panel cg-figure-panel min-h-[348px] justify-between">
-        <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <SkeletonBar className="h-5 w-32" />
-            <SkeletonBar className="h-4 w-44" />
+        <div className="cg-topo-stage">
+          {/* Left: Main Server Skeleton */}
+          <div className="cg-topo-col min-h-[460px]">
+            <div className="cg-topo-col-head">
+              <SkeletonBar className="h-5 w-32" />
+              <SkeletonBar className="h-5 w-16 rounded-full" />
+            </div>
+            <div className="cg-topo-col-body justify-between">
+              <div className="space-y-3">
+                <SkeletonBar className="h-16 w-full rounded-[10px]" />
+                <SkeletonBar className="h-16 w-full rounded-[10px]" />
+                <SkeletonBar className="h-20 w-full rounded-[10px]" />
+              </div>
+              <SkeletonBar className="h-10 w-full rounded-[8px]" />
+            </div>
           </div>
-          <SkeletonBar className="h-11 w-40" />
-        </div>
-        <SkeletonBar className="mt-6 h-[196px] w-full rounded-[10px]" />
-      </div>
 
-      <div className="cg-panel cg-capacity min-h-[348px] justify-between">
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <SkeletonBar className="h-5 w-28" />
-            <SkeletonBar className="h-4 w-24" />
+          {/* Middle: Two Sites Skeleton */}
+          <div className="cg-topo-sites-outer min-h-[460px]">
+            <div className="cg-topo-sites-legend">
+              <div className="flex flex-wrap gap-2">
+                {[0, 1, 2, 3, 4, 5].map((i) => (
+                  <SkeletonBar key={i} className="h-6 w-24 rounded-full" />
+                ))}
+              </div>
+            </div>
+            <div className="cg-topo-sites-grid">
+              {[0, 1].map((sIdx) => (
+                <div key={sIdx} className="cg-topo-site">
+                  <div className="cg-topo-site-head">
+                    <SkeletonBar className="h-5 w-28" />
+                    <SkeletonBar className="h-5 w-20 rounded-full" />
+                  </div>
+                  <div className="cg-topo-machines">
+                    {Array.from({ length: 10 }).map((_, mIdx) => (
+                      <SkeletonBar key={mIdx} className="h-[68px] w-full rounded-[10px]" />
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
-          <SkeletonBar className="h-10 w-32" />
-          <div className="grid grid-cols-10 gap-[5px]">
-            {Array.from({ length: 10 }).map((_, i) => (
-              <SkeletonBar key={i} className="h-[13px] w-full rounded-[3px]" />
-            ))}
-          </div>
-          <div className="space-y-3 pt-2">
-            <SkeletonBar className="h-5 w-full" />
-            <SkeletonBar className="h-5 w-full" />
-            <SkeletonBar className="h-5 w-full" />
-          </div>
-        </div>
-        <div className="flex justify-between border-t border-[var(--rule)] pt-4">
-          <SkeletonBar className="h-5 w-28" />
-          <SkeletonBar className="h-5 w-24" />
-        </div>
-      </div>
-    </div>
 
-    {/* Bottom Asymmetric Split Skeleton */}
-    <div className="cg-split cg-gap-top">
-      <div className="cg-panel overflow-hidden">
-        <div className="cg-panel-head">
-          <SkeletonBar className="h-5 w-32" />
-          <SkeletonBar className="h-4 w-24" />
-        </div>
-        <div className="space-y-2 border-t border-[var(--rule)] p-5">
-          {[0, 1, 2, 3].map((i) => (
-            <SkeletonBar key={i} className="h-10 w-full" />
-          ))}
-        </div>
-      </div>
-      <div className="cg-panel">
-        <div className="cg-panel-head">
-          <SkeletonBar className="h-5 w-32" />
-          <SkeletonBar className="h-4 w-24" />
-        </div>
-        <div className="space-y-4 px-[26px] pb-5">
-          {[0, 1, 2].map((i) => (
-            <SkeletonBar key={i} className="h-14 w-full" />
-          ))}
+          {/* Right: DC Servers Skeleton */}
+          <div className="cg-topo-col min-h-[460px]">
+            <div className="cg-topo-col-head">
+              <SkeletonBar className="h-5 w-28" />
+              <SkeletonBar className="h-5 w-14 rounded-full" />
+            </div>
+            <div className="cg-topo-col-body">
+              <SkeletonBar className="h-16 w-full rounded-[10px]" />
+              {[0, 1, 2, 3, 4, 5].map((i) => (
+                <SkeletonBar key={i} className="h-14 w-full rounded-[10px]" />
+              ))}
+            </div>
+          </div>
         </div>
       </div>
     </div>

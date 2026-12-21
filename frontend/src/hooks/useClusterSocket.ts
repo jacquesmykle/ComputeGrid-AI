@@ -4,20 +4,36 @@ import type {
   AuthUser,
   BenchmarkResponse,
   ComputeOfferInfo,
+  CreateJobRequest,
   EnergySnapshot,
+  Enterprise20kSimulationRequest,
+  Enterprise20kSimulationResponse,
+  ExecutorSpec,
   FinalEfficiencyReport,
   FinancialSimulationRequestV2,
+  FleetSummaryV2,
+  FleetV2Response,
   JobInfo,
+  LabFaultRequest,
+  MaintenanceIncident,
   NodeDetailResponse,
+  NodeHealthDetail,
   NodeInfo,
   OrgScaleSimulationResponse,
   PersistedAccounting,
+  PlacementComparisonRequest,
+  PlacementComparisonResponse,
   PlannerStatus,
   PolicyAuditEntry,
   PolicySettings,
+  PotentialSummary,
   PowerSummary,
+  ServerAgentInfo,
   SiteInfo,
   ToastNotice,
+  WorkloadDemandDetail,
+  WorkloadDemandSummary,
+  WorkloadOutputsResponse,
 } from "../types";
 
 export interface ClusterState {
@@ -47,6 +63,13 @@ export interface ClusterState {
   finalReport: FinalEfficiencyReport | null;
   reportModalOpen: boolean;
   toasts: ToastNotice[];
+  // V2 Control Plane State
+  fleetSummaryV2: FleetSummaryV2 | null;
+  registeredExecutors: Record<string, ExecutorSpec>;
+  maintenanceIncidents: MaintenanceIncident[];
+  maintenancePotential: PotentialSummary | null;
+  demands: WorkloadDemandSummary[];
+  serverAgents: ServerAgentInfo[];
 }
 
 const TOKEN_STORAGE_KEY = "cg-auth-token";
@@ -57,7 +80,7 @@ const DEFAULT_POLICY: PolicySettings = {
   kill_switch_latched_by: null,
   emergency_stop_acks: {},
   lab_epoch: 1,
-  policy_version: "2026.12.v1",
+  policy_version: "2026.12.v2",
   max_cpu_percent: 80,
   max_cluster_power_watts: null,
   max_concurrent_chunks_per_node: 1,
@@ -95,10 +118,12 @@ function writeStoredToken(token: string | null): void {
 class HttpError extends Error {
   status: number;
   detail: string;
-  constructor(status: number, detail: string) {
+  body: Record<string, unknown> | null;
+  constructor(status: number, detail: string, body: Record<string, unknown> | null = null) {
     super(detail || `HTTP ${status}`);
     this.status = status;
     this.detail = detail;
+    this.body = body;
   }
 }
 
@@ -113,15 +138,21 @@ async function fetchJson<T>(url: string, token: string | null, init?: RequestIni
   const resp = await fetch(url, { ...init, headers });
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
+    let parsedBody: Record<string, unknown> | null = null;
     try {
       const parsed = await resp.json();
-      if (typeof parsed?.detail === "string") detail = parsed.detail;
+      if (parsed && typeof parsed === "object") {
+        parsedBody = parsed as Record<string, unknown>;
+      }
+      if (typeof parsed?.reason_he === "string" && parsed.reason_he) detail = parsed.reason_he;
+      else if (typeof parsed?.message_he === "string" && parsed.message_he) detail = parsed.message_he;
+      else if (typeof parsed?.detail === "string") detail = parsed.detail;
       else if (parsed?.detail) detail = JSON.stringify(parsed.detail);
     } catch {
       const txt = await resp.text().catch(() => "");
       if (txt) detail = txt;
     }
-    throw new HttpError(resp.status, detail);
+    throw new HttpError(resp.status, detail, parsedBody);
   }
   return resp.json() as Promise<T>;
 }
@@ -156,9 +187,19 @@ export function useClusterSocket() {
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
+  // V2 Control Plane State
+  const [fleetSummaryV2, setFleetSummaryV2] = useState<FleetSummaryV2 | null>(null);
+  const [registeredExecutors, setRegisteredExecutors] = useState<Record<string, ExecutorSpec>>({});
+  const [maintenanceIncidents, setMaintenanceIncidents] = useState<MaintenanceIncident[]>([]);
+  const [maintenancePotential, setMaintenancePotential] = useState<PotentialSummary | null>(null);
+  const [demands, setDemands] = useState<WorkloadDemandSummary[]>([]);
+  const [serverAgents, setServerAgents] = useState<ServerAgentInfo[]>([]);
+
   const toastSeq = useRef(1);
   const lastWsSeq = useRef<number>(0);
   const siteScopeRef = useRef<string>(siteScope);
+  const v2RefreshTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     siteScopeRef.current = siteScope;
   }, [siteScope]);
@@ -168,7 +209,7 @@ export function useClusterSocket() {
     setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 5200);
+    }, 5600);
   }, []);
 
   const dismissToast = useCallback((id: number) => {
@@ -247,6 +288,53 @@ export function useClusterSocket() {
     };
   }, []);
 
+  const refreshV2Panels = useCallback(
+    async (explicitScope?: string) => {
+      if (authChecking || authRequired) return;
+      const scope = explicitScope ?? siteScopeRef.current;
+      const qs = encodeURIComponent(scope);
+      const [fleetRes, incRes, demRes, saRes] = await Promise.allSettled([
+        apiCall<FleetV2Response>(`/api/v2/fleet?site_id=${qs}`),
+        apiCall<{ count: number; potential: PotentialSummary; incidents: MaintenanceIncident[] }>(
+          `/api/v2/maintenance/incidents?site_id=${qs}`
+        ),
+        apiCall<{ count: number; demands: WorkloadDemandSummary[] }>("/api/v2/demands?limit=50"),
+        apiCall<{ count: number; server_agents: ServerAgentInfo[] }>("/api/v2/server-agents"),
+      ]);
+      if (fleetRes.status === "fulfilled" && fleetRes.value) {
+        if (fleetRes.value.summary) setFleetSummaryV2(fleetRes.value.summary);
+        if (fleetRes.value.registered_executors) setRegisteredExecutors(fleetRes.value.registered_executors);
+      }
+      if (incRes.status === "fulfilled" && incRes.value) {
+        setMaintenanceIncidents(incRes.value.incidents || []);
+        if (incRes.value.potential) setMaintenancePotential(incRes.value.potential);
+      }
+      if (demRes.status === "fulfilled" && demRes.value) {
+        setDemands(demRes.value.demands || []);
+      }
+      if (saRes.status === "fulfilled" && saRes.value) {
+        setServerAgents(saRes.value.server_agents || []);
+      }
+    },
+    [apiCall, authChecking, authRequired]
+  );
+
+  const scheduleV2Refresh = useCallback(() => {
+    if (v2RefreshTimerRef.current !== null) return;
+    v2RefreshTimerRef.current = window.setTimeout(() => {
+      v2RefreshTimerRef.current = null;
+      void refreshV2Panels();
+    }, 2200);
+  }, [refreshV2Panels]);
+
+  useEffect(() => {
+    return () => {
+      if (v2RefreshTimerRef.current !== null) {
+        window.clearTimeout(v2RefreshTimerRef.current);
+      }
+    };
+  }, []);
+
   const refreshState = useCallback(
     async (explicitScope?: string) => {
       if (authChecking || authRequired) return;
@@ -271,6 +359,7 @@ export function useClusterSocket() {
         setPolicyAudits(data.policy_audits || []);
         setEnergySnapshots(data.energy_snapshots || []);
         if (data.latest_benchmark) setLatestBenchmark(data.latest_benchmark);
+        void refreshV2Panels(scope);
       } catch (err) {
         if (!(err instanceof HttpError && err.status === 401)) {
           setError("לא ניתן להתחבר לשרת הבקרה. ודא שהמערכת פעילה ונסה שוב.");
@@ -279,7 +368,7 @@ export function useClusterSocket() {
         setLoading(false);
       }
     },
-    [apiCall, authChecking, authRequired]
+    [apiCall, authChecking, authRequired, refreshV2Panels]
   );
 
   // Re-fetch scoped state whenever siteScope changes
@@ -288,6 +377,15 @@ export function useClusterSocket() {
       void refreshState(siteScope);
     }
   }, [siteScope, authChecking, authRequired, refreshState]);
+
+  // Low-frequency background poll for Server Agents & Demands (no dedicated WS event)
+  useEffect(() => {
+    if (authChecking || authRequired) return;
+    const interval = window.setInterval(() => {
+      void refreshV2Panels();
+    }, 12000);
+    return () => window.clearInterval(interval);
+  }, [authChecking, authRequired, refreshV2Panels]);
 
   // Step 2: Authenticated WebSocket lifecycle with sequence gap detection
   useEffect(() => {
@@ -338,7 +436,7 @@ export function useClusterSocket() {
           const { type, payload, seq } = msg;
           if (typeof seq === "number" && type !== "pong") {
             if (seq <= lastWsSeq.current) {
-              return; // deduplicate replayed frames
+              return;
             }
             if (lastWsSeq.current > 0 && seq > lastWsSeq.current + 1) {
               lastWsSeq.current = seq;
@@ -359,6 +457,7 @@ export function useClusterSocket() {
                 return next;
               });
             }
+            scheduleV2Refresh();
           } else if (type === "site_updated" && payload) {
             setSites((prev) => {
               const idx = prev.findIndex((s) => s.site_id === payload.site_id);
@@ -367,6 +466,7 @@ export function useClusterSocket() {
               next[idx] = payload;
               return next;
             });
+            scheduleV2Refresh();
           } else if (type === "job_updated" && payload) {
             setJobs((prev) => {
               const idx = prev.findIndex((j) => j.id === payload.id);
@@ -375,6 +475,7 @@ export function useClusterSocket() {
               next[idx] = payload;
               return next;
             });
+            scheduleV2Refresh();
           } else if (type === "agent_log" && payload) {
             const scope = siteScopeRef.current;
             if (scope === "ALL" || !payload.site_id || payload.site_id === scope) {
@@ -404,10 +505,12 @@ export function useClusterSocket() {
             if (payload.reason_he) {
               pushToast("info", `${payload.node_id || ""}: ${payload.reason_he}`);
             }
+            scheduleV2Refresh();
           } else if (type === "final_report" && payload) {
             setFinalReport(payload);
             setReportModalOpen(true);
             pushToast("success", "המשימה הושלמה בהצלחה! דוח ההתייעלות המסכם מוכן.");
+            scheduleV2Refresh();
           }
         } catch {
           // ignore non-JSON pong frames
@@ -422,7 +525,11 @@ export function useClusterSocket() {
       if (pingTimer) window.clearInterval(pingTimer);
       ws?.close();
     };
-  }, [authChecking, authRequired, authToken, authMode, refreshState, pushToast, handleUnauthorized]);
+  }, [authChecking, authRequired, authToken, authMode, refreshState, scheduleV2Refresh, pushToast, handleUnauthorized]);
+
+  // ============================================================================
+  // Auth Actions
+  // ============================================================================
 
   const login = useCallback(async (username: string, password: string) => {
     try {
@@ -457,6 +564,10 @@ export function useClusterSocket() {
     }
   }, [apiCall, authMode]);
 
+  // ============================================================================
+  // Job Creation (Natural-Language Goal + Structured Multi-Workload V2)
+  // ============================================================================
+
   const submitGoal = useCallback(
     async (
       goalTextHe: string,
@@ -474,12 +585,13 @@ export function useClusterSocket() {
           body: JSON.stringify(body),
         });
         if (!res.ok) {
-          pushToast("error", res.reason_he || "הפעולה נחסמה על ידי מנוע המדיניות");
+          pushToast("warning", res.reason_he || "הפעולה נחסמה על ידי מנוע המדיניות");
         } else {
           pushToast(
             "success",
-            `הסוכן תכנן ושיגר משימה (${res.job?.id || ""}) · ${res.job?.total_docs || 0} מסמכים`
+            `הסוכן תכנן ושיגר משימה (${res.job?.id || ""}) · ${res.job?.total_docs || 0} יחידות`
           );
+          scheduleV2Refresh();
         }
         return res;
       } catch (err) {
@@ -487,8 +599,215 @@ export function useClusterSocket() {
         return { ok: false, reason_he: err instanceof Error ? err.message : "שגיאת תקשורת" };
       }
     },
-    [apiCall, pushToast]
+    [apiCall, pushToast, scheduleV2Refresh]
   );
+
+  const createJob = useCallback(
+    async (req: CreateJobRequest) => {
+      try {
+        const res = await apiCall<any>("/api/jobs", {
+          method: "POST",
+          body: JSON.stringify(req),
+        });
+        if (!res.ok) {
+          pushToast("warning", res.reason_he || "המשימה נחסמה על ידי מנוע המדיניות.");
+        } else {
+          pushToast(
+            "success",
+            `נפתחה משימת ${res.job?.task_type || req.task_type || "עיבוד"} (${res.job?.id || ""}) · ${res.job?.total_docs || req.doc_count || 0} יחידות`
+          );
+          scheduleV2Refresh();
+        }
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "יצירת המשימה נכשלה.";
+        pushToast("error", msg);
+        return { ok: false, verdict: "blocked", reason_he: msg };
+      }
+    },
+    [apiCall, pushToast, scheduleV2Refresh]
+  );
+
+  // ============================================================================
+  // V2 Health, Maintenance, Retest & Lab Fault / Protected-Session Controls
+  // ============================================================================
+
+  const fetchNodeHealth = useCallback(
+    async (nodeId: string) => {
+      return apiCall<NodeHealthDetail>(`/api/v2/nodes/${encodeURIComponent(nodeId)}/health`);
+    },
+    [apiCall]
+  );
+
+  const retestNode = useCallback(
+    async (nodeId: string) => {
+      try {
+        const res = await apiCall<{
+          ok: boolean;
+          request_id: string;
+          command_status: string;
+          agent_confirmed: boolean;
+          retesting_incident_ids: string[];
+          node_health: NodeHealthDetail;
+        }>(`/api/v2/nodes/${encodeURIComponent(nodeId)}/retest`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        if (res.agent_confirmed) {
+          pushToast("success", `בדיקת תקינות מחודשת בעמדה ${nodeId} הושלמה ואומתה ע״י הסוכן.`);
+        } else if (res.ok) {
+          pushToast("info", `נשלחה בקשת בדיקה מחדש ל-${nodeId} (סטטוס: ${res.command_status}).`);
+        } else {
+          pushToast("warning", `בדיקת תקינות בעמדה ${nodeId} לא אושרה (${res.command_status}).`);
+        }
+        void refreshV2Panels();
+        return res;
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : `הפעלת בדיקה מחדש ב-${nodeId} נכשלה.`);
+        return null;
+      }
+    },
+    [apiCall, pushToast, refreshV2Panels]
+  );
+
+  const acknowledgeIncident = useCallback(
+    async (incidentId: string, noteHe?: string) => {
+      try {
+        const res = await apiCall<{ ok: boolean; incident: MaintenanceIncident }>(
+          `/api/v2/maintenance/incidents/${encodeURIComponent(incidentId)}/acknowledge`,
+          {
+            method: "POST",
+            body: JSON.stringify(noteHe ? { note_he: noteHe } : {}),
+          }
+        );
+        pushToast("info", `תקלה ${incidentId} אושרה לטיפול (תיעוד בלבד — ללא עקיפת בדיקת תקינות).`);
+        void refreshV2Panels();
+        return res;
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : `אישור התקלה ${incidentId} נכשל.`);
+        return null;
+      }
+    },
+    [apiCall, pushToast, refreshV2Panels]
+  );
+
+  const injectOrClearFault = useCallback(
+    async (nodeId: string, req: LabFaultRequest) => {
+      try {
+        const res = await apiCall<{
+          ok: boolean;
+          request_id: string;
+          status: string;
+          agent_confirmed: boolean;
+          node_health: NodeHealthDetail;
+        }>(`/api/v2/lab/nodes/${encodeURIComponent(nodeId)}/fault`, {
+          method: "POST",
+          body: JSON.stringify(req),
+        });
+        if (req.action === "inject") {
+          pushToast(
+            "warning",
+            `הוזרקה תקלה (${req.check_name || "health"}) בעמדה ${nodeId} · סטטוס סוכן: ${res.status}.`
+          );
+        } else {
+          pushToast(
+            "info",
+            req.auto_retest
+              ? `תקלה נוקתה ונבדקה מחדש בעמדה ${nodeId} (${res.status}).`
+              : `תנאי התקלה נוקה בסוכן ${nodeId} — יש להפעיל ״בדיקת תקינות מחדש״ לאימות חזרה לעיבוד.`
+          );
+        }
+        void refreshV2Panels();
+        return res;
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : `פעולת תקלה בעמדה ${nodeId} נכשלה.`);
+        return null;
+      }
+    },
+    [apiCall, pushToast, refreshV2Panels]
+  );
+
+  const toggleProtectedSession = useCallback(
+    async (nodeId: string, active: boolean) => {
+      try {
+        const res = await apiCall<{
+          ok: boolean;
+          request_id: string;
+          status: string;
+          agent_confirmed: boolean;
+          node: NodeInfo;
+        }>(`/api/v2/lab/nodes/${encodeURIComponent(nodeId)}/protected-session`, {
+          method: "POST",
+          body: JSON.stringify({ active }),
+        });
+        pushToast(
+          "info",
+          active
+            ? `סשן משתמש מוגן זמני הופעל בעמדה ${nodeId} (${res.status}).`
+            : `סשן משתמש מוגן זמני הוסר מעמדה ${nodeId} (${res.status}).`
+        );
+        void refreshV2Panels();
+        return res;
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : `עדכון סשן מוגן בעמדה ${nodeId} נכשל.`);
+        return null;
+      }
+    },
+    [apiCall, pushToast, refreshV2Panels]
+  );
+
+  // ============================================================================
+  // V2 Job Outputs, Demands, Placement Compare & 20k Enterprise Sim
+  // ============================================================================
+
+  const fetchJobOutputs = useCallback(
+    async (jobId: string, limit = 200) => {
+      return apiCall<WorkloadOutputsResponse>(
+        `/api/v2/jobs/${encodeURIComponent(jobId)}/outputs?limit=${limit}`
+      );
+    },
+    [apiCall]
+  );
+
+  const fetchDemandDetail = useCallback(
+    async (demandId: string) => {
+      return apiCall<WorkloadDemandDetail>(`/api/v2/demands/${encodeURIComponent(demandId)}`);
+    },
+    [apiCall]
+  );
+
+  const fetchDemandOutputs = useCallback(
+    async (demandId: string, limit = 200) => {
+      return apiCall<WorkloadOutputsResponse>(
+        `/api/v2/demands/${encodeURIComponent(demandId)}/outputs?limit=${limit}`
+      );
+    },
+    [apiCall]
+  );
+
+  const comparePlacements = useCallback(
+    async (req: PlacementComparisonRequest) => {
+      return apiCall<PlacementComparisonResponse>("/api/v2/energy/compare", {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    [apiCall]
+  );
+
+  const simulateEnterprise20k = useCallback(
+    async (req: Enterprise20kSimulationRequest) => {
+      return apiCall<Enterprise20kSimulationResponse>("/api/v2/simulations/enterprise-20k", {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    [apiCall]
+  );
+
+  // ============================================================================
+  // Hardened Lab & Cluster Controls
+  // ============================================================================
 
   const resetLab = useCallback(async () => {
     try {
@@ -502,7 +821,15 @@ export function useClusterSocket() {
       pushToast("info", res.message_he || "סביבת המעבדה אופסה בהצלחה.");
       return res;
     } catch (err) {
+      if (err instanceof HttpError && err.status === 409) {
+        pushToast(
+          "error",
+          err.detail || "לא ניתן לאפס מעבדה בזמן שעצירת חירום נעולה — יש לשחרר עצירת חירום באימות מנהל קודם."
+        );
+        return { ok: false, reason_he: err.detail };
+      }
       pushToast("error", err instanceof Error ? err.message : "איפוס המעבדה נכשל.");
+      return { ok: false };
     }
   }, [apiCall, refreshState, pushToast]);
 
@@ -526,7 +853,11 @@ export function useClusterSocket() {
     async (nodeId: string) => {
       try {
         const res = await apiCall<any>(`/api/lab/nodes/${nodeId}/local-reclaim`, { method: "POST" });
-        pushToast("warning", `הופעל שחרור מקומי ״אני חוזר לעבוד״ בעמדה ${nodeId}.`);
+        const cd = res?.cooldown_sec ?? 300;
+        pushToast(
+          "warning",
+          `הופעל שחרור מקומי ״אני חוזר לעבוד״ בעמדה ${nodeId} (תקופת צינון ${cd} שנ׳).`
+        );
         return res;
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : `שחרור מקומי בעמדה ${nodeId} נכשל.`);
@@ -542,7 +873,10 @@ export function useClusterSocket() {
           method: "POST",
           body: JSON.stringify({ presence_state: presenceState }),
         });
-        pushToast("info", `מצב נוכחות בעמדה ${nodeId} עודכן (${presenceState}).`);
+        const suffix = res?.command_status
+          ? ` (${res.agent_confirmed ? "אושר ע״י הסוכן" : res.command_status})`
+          : "";
+        pushToast("info", `מצב נוכחות בעמדה ${nodeId} עודכן ל-${presenceState}${suffix}.`);
         return res;
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : `עדכון נוכחות בעמדה ${nodeId} נכשל.`);
@@ -596,8 +930,12 @@ export function useClusterSocket() {
   const setNodeAvailable = useCallback(
     async (nodeId: string) => {
       try {
-        await apiCall<any>(`/api/nodes/${nodeId}/simulate/available`, { method: "POST" });
-        pushToast("success", `העמדה ${nodeId} הוחזרה למצב זמין`);
+        const res = await apiCall<any>(`/api/nodes/${nodeId}/simulate/available`, { method: "POST" });
+        const suffix = res?.command_status
+          ? ` (${res.agent_confirmed ? "אושר ע״י הסוכן" : res.command_status})`
+          : "";
+        pushToast("success", `העמדה ${nodeId} סומנה כפנויה${suffix}.`);
+        return res;
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : `החזרת העמדה ${nodeId} נכשלה.`);
       }
@@ -616,9 +954,13 @@ export function useClusterSocket() {
             trigger_evening_evaluation: true,
           }),
         });
+        const targetedCount = (res.targeted_nodes || res.affected_energy_only_nodes || []).length;
+        const confirmedCount = (res.confirmed_nodes || []).length;
         pushToast(
           "info",
-          `שעון ההדמיה קודם ב-${minutes} דקות (${(res.affected_energy_only_nodes || []).length} עמדות חיסכון חשמל הוערכו).`
+          res.agent_owned
+            ? `פקודת קידום שעון (+${minutes} דק׳) נשלחה ל-${targetedCount} עמדות (${confirmedCount} אישרו ביצוע מקומי).`
+            : `שעון ההדמיה קודם ב-${minutes} דקות (${targetedCount} עמדות חיסכון חשמל הוערכו).`
         );
         return res;
       } catch (err) {
@@ -629,12 +971,13 @@ export function useClusterSocket() {
   );
 
   const disconnectSite = useCallback(
-    async (siteId: string) => {
+    async (siteId: string, ttlSec = 120) => {
       try {
         const res = await apiCall<any>(`/api/lab/sites/${encodeURIComponent(siteId)}/disconnect`, {
           method: "POST",
+          body: JSON.stringify({ ttl_sec: ttlSec }),
         });
-        pushToast("error", `נותק שער האתר ${siteId} — משימות מנותבות לאתר הפעיל.`);
+        pushToast("error", `הופעל ניתוק מבוקר ומתמשך (Partition) לשער ${siteId} — העומס מנותב לאתר הפעיל.`);
         return res;
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : `ניתוק האתר ${siteId} נכשל.`);
@@ -649,7 +992,11 @@ export function useClusterSocket() {
         const res = await apiCall<any>(`/api/lab/sites/${encodeURIComponent(siteId)}/reconnect`, {
           method: "POST",
         });
-        pushToast("success", `שער האתר ${siteId} חובר מחדש.`);
+        if (res?.awaiting_real_handshake) {
+          pushToast("info", `הוסר ה-Partition של ${siteId} — ממתין ל-handshake אמיתי משער האתר ורישום מחודש.`);
+        } else {
+          pushToast("success", `שער האתר ${siteId} חובר מחדש.`);
+        }
         return res;
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : `חיבור מחדש של האתר ${siteId} נכשל.`);
@@ -732,7 +1079,10 @@ export function useClusterSocket() {
             `הופעלה מגבלת הספק של ${patch.max_cluster_power_watts}W — העיבוד מותאם או מושהה ללא כיבוי עמדות.`
           );
         } else if (patch.tariff_ils_per_kwh != null) {
-          pushToast("info", `תעריף החשמל עודכן ל-₪${patch.tariff_ils_per_kwh.toFixed(2)} לקוט״ש (חל על מרווחים עתידיים בלבד).`);
+          pushToast(
+            "info",
+            `תעריף החשמל עודכן ל-₪${patch.tariff_ils_per_kwh.toFixed(2)} לקוט״ש (חל על מרווחים עתידיים בלבד).`
+          );
         }
         return res;
       } catch (err) {
@@ -779,7 +1129,7 @@ export function useClusterSocket() {
       try {
         const params = new URLSearchParams();
         if (jobId) params.set("job_id", jobId);
-        params.set("site_id", siteScopeRef.current);
+        params.set("site_scope", siteScopeRef.current);
         const report = await apiCall<FinalEfficiencyReport>(`/api/agent/report?${params.toString()}`);
         setFinalReport(report);
         setReportModalOpen(true);
@@ -836,6 +1186,12 @@ export function useClusterSocket() {
       finalReport,
       reportModalOpen,
       toasts,
+      fleetSummaryV2,
+      registeredExecutors,
+      maintenanceIncidents,
+      maintenancePotential,
+      demands,
+      serverAgents,
     } satisfies ClusterState,
     setSiteScope,
     setReportModalOpen,
@@ -843,7 +1199,19 @@ export function useClusterSocket() {
     login,
     logout,
     refreshState,
+    refreshV2Panels,
     submitGoal,
+    createJob,
+    fetchNodeHealth,
+    retestNode,
+    acknowledgeIncident,
+    injectOrClearFault,
+    toggleProtectedSession,
+    fetchJobOutputs,
+    fetchDemandDetail,
+    fetchDemandOutputs,
+    comparePlacements,
+    simulateEnterprise20k,
     resetLab,
     simulateUserReturn,
     triggerLocalReclaim,

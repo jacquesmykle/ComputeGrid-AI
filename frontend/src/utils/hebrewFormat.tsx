@@ -1,5 +1,22 @@
 import React from "react";
-import type { AgentLogEntry, NodeInfo, NodeStatus, PolicyAuditEntry, UserRole } from "../types";
+import type {
+  AgentLogEntry,
+  DataLabel,
+  EnergySavingSubstate,
+  HealthCheckName,
+  HealthCheckStatus,
+  HealthSeverity,
+  IncidentStatus,
+  InitialCohort,
+  NodeInfo,
+  NodeStatus,
+  OperationalState,
+  PerformanceTier,
+  PolicyAuditEntry,
+  SourceServerFamily,
+  TaskType,
+  UserRole,
+} from "../types";
 import { Ltr } from "../components/ui/Ltr";
 
 /**
@@ -22,11 +39,14 @@ export function renderMixedHebrew(text: string): React.ReactNode {
     "GB",
     "GiB",
     "MB",
+    "Mbps",
     "GPU",
     "CPU",
+    "cores",
     "M",
     "h",
     "d",
+    "°C",
   ]);
   const trailingPunct = new Set([".", ",", ":", ";", "-", "/"]);
 
@@ -78,89 +98,187 @@ export function renderMixedHebrew(text: string): React.ReactNode {
   return parts;
 }
 
-export type DisplayStateKey =
-  | "protected"
-  | "shutdown_pending"
-  | "simulated_off"
-  | "processing"
-  | "available"
-  | "user_active"
-  | "offline";
+// ============================================================================
+// Disjoint 7-State Operational Classification (Primary V2 Source of Truth)
+// ============================================================================
+
+export type DisplayStateKey = OperationalState;
 
 export interface DisplayStateMeta {
-  key: DisplayStateKey;
+  key: OperationalState;
   dotClass: "ok" | "blue" | "busy" | "idle" | "bad";
   labelShort: string;
   labelFull: string;
+  sublabel?: string;
   rank: number;
 }
 
+const KNOWN_OP_STATES = new Set<OperationalState>([
+  "compute_ready",
+  "computing",
+  "energy_saving",
+  "unhealthy",
+  "protected",
+  "temporarily_busy",
+  "unknown",
+]);
+
 /**
- * Derive non-overlapping Hebrew operational state from the separated endpoint state axes:
- * distinguishes planned simulated shutdown from unplanned outage, and clearly highlights protected stations.
+ * Resolve the authoritative disjoint operational state of a workstation.
+ * Always prioritizes backend v2 `operational_state` (fixing the legacy status="available" bug on unhealthy PCs!).
  */
-export function nodeDisplayState(node: NodeInfo): DisplayStateMeta {
-  if (node.connection_state === "disconnected" || node.status === "offline" || node.status === "error") {
-    return {
-      key: "offline",
-      dotClass: "bad",
-      labelShort: "הקשר נותק",
-      labelFull: "הקשר נותק (תקלה / איבוד תקשורת)",
-      rank: 6,
-    };
+export function resolveOperationalState(node: NodeInfo): OperationalState {
+  const raw = node.operational_state as OperationalState | undefined;
+  if (raw && KNOWN_OP_STATES.has(raw)) {
+    return raw;
+  }
+  // Safe fallback if a legacy snapshot lacks operational_state
+  if (!node.connected || node.connection_state === "disconnected" || node.status === "offline") {
+    return "unknown";
   }
   if (node.policy_group === "protected" || node.is_critical) {
-    return {
-      key: "protected",
-      dotClass: "busy",
-      labelShort: "מוגנת",
-      labelFull: node.is_critical ? "מוגנת · עמדה קריטית" : "מוגנת · החרגת תפקיד/מדיניות",
-      rank: 4,
-    };
+    return "protected";
   }
-  if (node.power_state === "shutdown_pending") {
-    return {
-      key: "shutdown_pending",
-      dotClass: "busy",
-      labelShort: "ממתינה לכיבוי",
-      labelFull: "ממתינה לכיבוי מקומי (ספירה לאחור)",
-      rank: 2,
-    };
-  }
-  if (node.power_state === "simulated_off" || node.power_state === "off" || node.status === "sleep") {
-    return {
-      key: "simulated_off",
-      dotClass: "idle",
-      labelShort: "כבויה בהדמיה",
-      labelFull: "כבויה בהדמיה [סימולציה] — חיסכון חשמל",
-      rank: 5,
-    };
+  if (node.health_status === "unhealthy" || (node.active_faults_count ?? 0) > 0 || node.status === "error") {
+    return "unhealthy";
   }
   if (node.execution_state === "executing" || node.status === "processing") {
-    return {
-      key: "processing",
-      dotClass: "blue",
-      labelShort: "מבצעת עיבוד",
-      labelFull: "מבצעת עיבוד ONNX מבוזר",
-      rank: 0,
-    };
+    return "computing";
+  }
+  if (node.policy_group === "energy_only") {
+    return "energy_saving";
   }
   if (node.presence_state === "active" || node.presence_state === "remote_active" || node.status === "user_active") {
-    return {
-      key: "user_active",
-      dotClass: "busy",
-      labelShort: "בשימוש",
-      labelFull: "בשימוש משתמש — מוגנת מעיבוד וכיבוי",
-      rank: 3,
-    };
+    return "temporarily_busy";
   }
-  return {
-    key: "available",
-    dotClass: "ok",
-    labelShort: node.offer_active ? "זמינה לעיבוד" : "פנויה",
-    labelFull: node.offer_active ? "זמינה לעיבוד (הצעה מקומית פעילה)" : "פנויה מקומית",
-    rank: 1,
-  };
+  if (node.policy_group === "compute_only" && node.offer_active) {
+    return "compute_ready";
+  }
+  return "unknown";
+}
+
+export function energySavingSubstateLabelHe(sub?: EnergySavingSubstate | string | null): string {
+  switch (sub) {
+    case "eligible":
+      return "זכאית לחיסכון";
+    case "countdown":
+      return "ספירה לאחור לכיבוי";
+    case "asleep":
+      return "בשינה [סימולציה]";
+    case "off":
+      return "כבויה [סימולציה]";
+    default:
+      return "חיסכון בחשמל";
+  }
+}
+
+export function operationalStateLabelHe(state: OperationalState | string): string {
+  switch (state) {
+    case "computing":
+      return "בעיבוד פעיל";
+    case "compute_ready":
+      return "כשירה לעיבוד";
+    case "energy_saving":
+      return "חיסכון בחשמל";
+    case "unhealthy":
+      return "לא תקינה";
+    case "protected":
+      return "מוגנת";
+    case "temporarily_busy":
+      return "עסוקה זמנית";
+    default:
+      return "לא ידוע";
+  }
+}
+
+export function operationalStateDotClass(state: OperationalState | string): "ok" | "blue" | "busy" | "idle" | "bad" {
+  switch (state) {
+    case "computing":
+      return "blue";
+    case "compute_ready":
+      return "ok";
+    case "unhealthy":
+      return "bad";
+    case "protected":
+    case "temporarily_busy":
+      return "busy";
+    case "energy_saving":
+    default:
+      return "idle";
+  }
+}
+
+export function nodeDisplayState(node: NodeInfo): DisplayStateMeta {
+  const op = resolveOperationalState(node);
+  const sub = node.energy_saving_substate as EnergySavingSubstate | undefined;
+  const faults = node.active_faults_count ?? 0;
+
+  switch (op) {
+    case "computing":
+      return {
+        key: "computing",
+        dotClass: "blue",
+        labelShort: "בעיבוד פעיל",
+        labelFull: "בעיבוד פעיל (מקטע עיבוד מבוזר)",
+        rank: 0,
+      };
+    case "compute_ready":
+      return {
+        key: "compute_ready",
+        dotClass: "ok",
+        labelShort: "כשירה לעיבוד",
+        labelFull: node.offer_active ? "כשירה לעיבוד (הצעה מקומית פעילה)" : "כשירה לעיבוד",
+        rank: 1,
+      };
+    case "unhealthy":
+      return {
+        key: "unhealthy",
+        dotClass: "bad",
+        labelShort: faults > 0 ? `לא תקינה (${faults})` : "לא תקינה",
+        labelFull:
+          faults > 0
+            ? `לא תקינה · ${faults} תקלות תקינות פתוחות (הצעות עיבוד הוסרו)`
+            : "לא תקינה · הצעות עיבוד הוסרו עד לבדיקה תקינה",
+        sublabel: faults > 0 ? `${faults} תקלות` : undefined,
+        rank: 2,
+      };
+    case "temporarily_busy":
+      return {
+        key: "temporarily_busy",
+        dotClass: "busy",
+        labelShort: "עסוקה זמנית",
+        labelFull: "עסוקה זמנית · משתמש פעיל או בתקופת צינון",
+        rank: 3,
+      };
+    case "energy_saving": {
+      const subLabel = energySavingSubstateLabelHe(sub);
+      const isCountdown = sub === "countdown" || node.power_state === "shutdown_pending";
+      return {
+        key: "energy_saving",
+        dotClass: isCountdown ? "busy" : "idle",
+        labelShort: sub && sub !== "none" ? subLabel : "חיסכון בחשמל",
+        labelFull: `חיסכון בחשמל · ${subLabel}`,
+        sublabel: subLabel,
+        rank: 4,
+      };
+    }
+    case "protected":
+      return {
+        key: "protected",
+        dotClass: "busy",
+        labelShort: "מוגנת",
+        labelFull: node.is_critical ? "מוגנת · עמדה קריטית (ללא מגע)" : "מוגנת · החרגת תפקיד/מדיניות",
+        rank: 5,
+      };
+    default:
+      return {
+        key: "unknown",
+        dotClass: !node.connected ? "bad" : "idle",
+        labelShort: !node.connected ? "מנותקת" : "לא ידוע",
+        labelFull: !node.connected ? "הקשר נותק / ממתינה לרישום משער האתר" : "מצב לא ידוע (בטוח)",
+        rank: 6,
+      };
+  }
 }
 
 export function nodeStatusMeta(status: NodeStatus): {
@@ -171,15 +289,213 @@ export function nodeStatusMeta(status: NodeStatus): {
 } {
   switch (status) {
     case "processing":
-      return { dotClass: "blue", labelShort: "מבצעת עיבוד", labelFull: "מבצעת עיבוד", filterKey: "processing" };
+      return { dotClass: "blue", labelShort: "בעיבוד פעיל", labelFull: "בעיבוד פעיל", filterKey: "processing" };
     case "available":
-      return { dotClass: "ok", labelShort: "זמינה לעיבוד", labelFull: "זמינה לעיבוד", filterKey: "available" };
+      return { dotClass: "ok", labelShort: "כשירה לעיבוד", labelFull: "כשירה לעיבוד", filterKey: "available" };
     case "user_active":
-      return { dotClass: "busy", labelShort: "בשימוש", labelFull: "בשימוש משתמש", filterKey: "user_active" };
+      return { dotClass: "busy", labelShort: "עסוקה זמנית", labelFull: "עסוקה זמנית", filterKey: "user_active" };
     case "sleep":
       return { dotClass: "idle", labelShort: "כבויה בהדמיה", labelFull: "כבויה בהדמיה [סימולציה]", filterKey: "sleep" };
     default:
       return { dotClass: "bad", labelShort: "הקשר נותק", labelFull: "הקשר נותק / תקלה", filterKey: "offline" };
+  }
+}
+
+// ============================================================================
+// V2 Domain Label Formatters
+// ============================================================================
+
+export function performanceTierLabelHe(tier?: PerformanceTier | string | null): string {
+  switch (tier) {
+    case "strong":
+      return "חזקה";
+    case "medium":
+      return "בינונית";
+    case "weak":
+      return "חלשה";
+    default:
+      return "לא ידועה";
+  }
+}
+
+export function initialCohortLabelHe(cohort?: InitialCohort | string | null): string {
+  switch (cohort) {
+    case "healthy_strong":
+      return "חזקות תקינות";
+    case "healthy_medium":
+      return "בינוניות תקינות";
+    case "weak":
+      return "חלשות (חיסכון)";
+    case "protected":
+      return "מוגנות";
+    case "faulty":
+      return "תקולות ברות-תיקון";
+    default:
+      return "לא מסווגות";
+  }
+}
+
+export function healthCheckNameLabelHe(name: HealthCheckName | string): string {
+  switch (name) {
+    case "cpu_health":
+      return "תקינות מעבד וטמפרטורה";
+    case "memory_health":
+      return "תקינות זיכרון (RAM)";
+    case "disk_health":
+      return "שטח דיסק ו-Scratch";
+    case "network_health":
+      return "קישוריות ורוחב פס";
+    case "os_health":
+      return "תקינות מערכת הפעלה";
+    case "gpu_health":
+      return "מאיצי GPU (אימות)";
+    case "security_compliance":
+      return "תאימות אבטחה ומדיניות";
+    case "agent_health":
+      return "בריאות סוכן הקצה";
+    default:
+      return name;
+  }
+}
+
+export function healthCheckStatusLabelHe(status: HealthCheckStatus | string): string {
+  switch (status) {
+    case "pass":
+      return "תקין";
+    case "warn":
+      return "אזהרה";
+    case "fail":
+      return "נכשל";
+    case "not_applicable":
+      return "לא רלוונטי";
+    default:
+      return "לא ידוע";
+  }
+}
+
+export function severityLabelHe(sev: HealthSeverity | string): string {
+  switch (sev) {
+    case "critical":
+      return "קריטי";
+    case "high":
+      return "גבוה";
+    case "medium":
+      return "בינוני";
+    case "low":
+      return "נמוך";
+    default:
+      return "מידע";
+  }
+}
+
+export function incidentStatusLabelHe(status: IncidentStatus | string): string {
+  switch (status) {
+    case "open":
+      return "פתוחה";
+    case "acknowledged":
+      return "אושרה לטיפול";
+    case "retesting":
+    case "retest_pending":
+      return "בבדיקה מחדש";
+    case "resolved":
+      return "נפתרה";
+    default:
+      return status;
+  }
+}
+
+export function taskTypeLabelHe(taskType: TaskType | string): string {
+  switch (taskType) {
+    case "rag_embeddings":
+      return "יצירת Embeddings (RAG)";
+    case "text_classification":
+      return "סיווג מסמכים (ONNX)";
+    case "log_analytics":
+      return "ניתוח יומני מערכת";
+    case "media_transcode":
+      return "עיבוד וקידוד מדיה";
+    case "tabular_analytics":
+      return "אנליטיקה טבלאית";
+    case "ci_packaged_test":
+      return "בדיקות CI ארוזות";
+    case "numerical_simulation":
+      return "סימולציה נומרית (Monte Carlo)";
+    default:
+      return taskType;
+  }
+}
+
+export function sourceServerFamilyLabelHe(family: SourceServerFamily | string): string {
+  switch (family) {
+    case "ai_server":
+      return "שרת AI";
+    case "monitoring_server":
+      return "שרת ניטור";
+    case "video_server":
+      return "שרת וידאו ומדיה";
+    case "analytics_server":
+      return "שרת אנליטיקה";
+    case "cicd_server":
+      return "שרת CI/CD";
+    case "simulation_server":
+      return "שרת סימולציה";
+    default:
+      return family;
+  }
+}
+
+export function unitLabelHe(unit?: string | null): string {
+  switch (unit) {
+    case "docs":
+      return "מסמכים";
+    case "log_batches":
+      return "אצוות יומנים";
+    case "segments":
+      return "מקטעי מדיה";
+    case "partitions":
+      return "מחיצות";
+    case "test_cases":
+      return "מקרי בדיקה";
+    default:
+      return "פריטים";
+  }
+}
+
+export function dataLabelHe(label?: DataLabel | string | null): string {
+  switch (label) {
+    case "public":
+      return "ציבורי";
+    case "internal":
+      return "פנימי";
+    case "confidential":
+      return "חסוי";
+    case "restricted":
+      return "מוגבל (חסום להאצלה)";
+    default:
+      return label || "פנימי";
+  }
+}
+
+export function demandStatusLabelHe(status: string): string {
+  switch (status) {
+    case "submitted":
+      return "הוגשה";
+    case "queued":
+      return "בתור";
+    case "running":
+      return "בעיבוד";
+    case "completed":
+      return "הושלמה";
+    case "acknowledged":
+      return "אושרה במקור";
+    case "failed":
+      return "נכשלה";
+    case "cancelled":
+      return "בוטלה";
+    case "rejected":
+      return "נדחתה במדיניות";
+    default:
+      return status;
   }
 }
 
@@ -199,7 +515,7 @@ export function policyGroupLabelHe(group: string): string {
 export function hardwareClassLabelHe(cls: string): string {
   switch (cls) {
     case "capable":
-      return "חזקה (מתאימה לעיבוד)";
+      return "כשירת חומרה לעיבוד";
     case "weak":
       return "חלשה (חיסכון חשמל)";
     default:
@@ -241,6 +557,9 @@ export function shortStationDisplayName(displayNameHe: string): string {
       .replace(/^עמדת\s+/, "")
       .replace(/\(קריטית\)$/, "")
       .replace(/\(מוגנת[^)]*\)$/, "")
+      .replace(/\(תקלה[^)]*\)$/, "")
+      .replace(/\(שטח דיסק[^)]*\)$/, "")
+      .replace(/\(חוסר תאימות[^)]*\)$/, "")
       .trim()
       .replace(/\s+\d{2}$/, "")
       .trim() || displayNameHe
@@ -283,8 +602,7 @@ export function parseHebrewGoalClient(goalTextHe: string): {
 }
 
 /**
- * Structured event summarizer: uses structured `node_id`, `site_id`, `reason_code`, `actor`
- * instead of regex-scraping workstation IDs out of free text.
+ * Structured event summarizer: uses structured `node_id`, `site_id`, `reason_code`, `actor`.
  */
 export function summarizeDecision(entry: AgentLogEntry): {
   title: string;
@@ -325,8 +643,8 @@ export function summarizeDecision(entry: AgentLogEntry): {
   }
   if (type === "JOB_COMPLETED") {
     return {
-      title: "עיבוד המסמכים הושלם",
-      detail: decision.split(/[.。]/)[0] || "המשימה הסתיימה והתוצאות נשמרו",
+      title: "המשימה הושלמה",
+      detail: decision.split(/[.。]/)[0] || "המשימה הסתיימה והתוצאות המאומתות נשמרו",
       outcomeLabel,
       outcomeTone,
     };
@@ -400,9 +718,14 @@ export function summarizeAudit(audit: PolicyAuditEntry): {
     auth_login: approved ? "התחברות משתמש" : "ניסיון התחברות נכשל",
     auth_logout: "התנתקות משתמש",
     lab_local_reclaim: "שחרור מקומי ״אני חוזר לעבוד״",
-    lab_site_disconnect: "ניתוק שער אתר (מעבדה)",
-    lab_site_reconnect: "חיבור מחדש של שער אתר (מעבדה)",
+    lab_site_disconnect: "ניתוק שער אתר מבוקר (Partition)",
+    lab_site_reconnect: "הסרת ניתוק שער אתר (ממתין ל-Handshake)",
     lab_advance_clock: "קידום שעון ערב (מעבדה)",
+    acknowledge_maintenance_incident: "אישור טיפול בתקלת תחזוקה",
+    request_health_retest: "בקשת בדיקת תקינות מחודשת",
+    lab_fault_inject: "הזרקת תקלת מעבדה לעמדה",
+    lab_fault_clear: "ניקוי תקלת מעבדה בעמדה",
+    lab_protected_session: "עדכון סשן משתמש מוגן זמני",
   };
   const baseTitle =
     actionMap[audit.action] ||
@@ -423,4 +746,61 @@ export function topologyLabelHe(topology: string): string {
   if (topology === "esxi_docker_single_host") return "סביבת Docker מקומית";
   if (topology === "esxi_multi_vm") return "אשכול VM מקומי";
   return "סביבה מקומית";
+}
+
+export function formatTypedOutputSummary(
+  taskType: string,
+  output: Record<string, unknown> | null | undefined
+): string {
+  const o = output || {};
+  if (taskType === "rag_embeddings") {
+    const dim = o.embedding_dim ?? 384;
+    const norm = typeof o.vector_norm === "number" ? o.vector_norm.toFixed(3) : "—";
+    return `dim=${dim}, norm=${norm}`;
+  }
+  if (taskType === "text_classification") {
+    const label = String(o.predicted_label ?? o.label ?? "—");
+    const score =
+      typeof o.confidence === "number"
+        ? o.confidence.toFixed(3)
+        : typeof o.score === "number"
+          ? o.score.toFixed(3)
+          : "";
+    return score ? `${label} (${score})` : label;
+  }
+  if (taskType === "log_analytics") {
+    const total = o.total_lines ?? o.lines_parsed ?? o.event_count ?? "—";
+    const sevCounts = o.severity_counts as Record<string, number> | undefined;
+    const errs = (sevCounts?.ERROR ?? 0) + (sevCounts?.CRITICAL ?? 0);
+    return `שורות: ${total} · שגיאות: ${errs}`;
+  }
+  if (taskType === "media_transcode") {
+    const fmt = String(o.format ?? o.output_format ?? "IMG");
+    const w = o.width ?? o.output_width ?? "?";
+    const h = o.height ?? o.output_height ?? "?";
+    const bytes = o.encoded_bytes ?? o.byte_size ?? 0;
+    return `${fmt} ${w}×${h} (${bytes} B)`;
+  }
+  if (taskType === "tabular_analytics") {
+    const cnt = o.count ?? o.row_count ?? "—";
+    const sum = typeof o.sum === "number" ? o.sum.toFixed(2) : "—";
+    return `count=${cnt}, sum=${sum}`;
+  }
+  if (taskType === "ci_packaged_test") {
+    const passed = o.passed ?? o.tests_passed ?? "—";
+    const total = o.total ?? o.tests_total ?? "—";
+    return `passed ${passed}/${total}`;
+  }
+  if (taskType === "numerical_simulation") {
+    const est =
+      typeof o.estimate === "number"
+        ? o.estimate.toFixed(5)
+        : typeof o.mean === "number"
+          ? o.mean.toFixed(5)
+          : "—";
+    const trials = o.trials ?? o.sample_count ?? "—";
+    return `estimate=${est} (n=${trials})`;
+  }
+  const preview = JSON.stringify(o);
+  return preview.length > 72 ? `${preview.slice(0, 69)}…` : preview;
 }

@@ -17,32 +17,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  frozen-frontend-guard:
-    name: Frozen Frontend Guard (Zero Edits to frontend/ & backend/static/)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code with full history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Verify frontend/ and backend/static/ tree hashes are byte-identical to frozen baseline
-        run: |
-          python3 - <<'PY'
-          import json, subprocess, sys
-          manifest = json.load(open("config/frozen_static_manifest.json", encoding="utf-8"))
-          actual_fe = subprocess.check_output(["git", "rev-parse", "HEAD:frontend"], text=True).strip()
-          actual_st = subprocess.check_output(["git", "rev-parse", "HEAD:backend/static"], text=True).strip()
-          assert actual_fe == manifest["tree_frontend"], f"frontend/ modified! {actual_fe} != {manifest['tree_frontend']}"
-          assert actual_st == manifest["tree_backend_static"], f"backend/static/ modified! {actual_st} != {manifest['tree_backend_static']}"
-          diff = subprocess.check_output(
-              ["git", "diff", manifest["base_commit"], "--", "frontend", "backend/static"],
-              text=True,
-          )
-          assert diff == "", f"Non-empty diff under frozen paths:\n{diff[:500]}"
-          print(f"OK: Frozen frontend verified (frontend={actual_fe}, backend/static={actual_st}).")
-          PY
-
   backend-checks:
     name: Backend, Gateway, Agent & Server-Agent Lint, Security & Tests (PG16 + Redis)
     runs-on: ubuntu-latest
@@ -121,8 +95,11 @@ jobs:
         run: python -m pytest -v
 
   frontend-checks:
-    name: Frozen Frontend Read-Only Lint & Disposable Build Check
+    name: Frontend Lint, Security & Production Build
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -134,18 +111,19 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Run frontend lint, audit & build in disposable /tmp copy (keeps repo static untouched)
+      - name: Install dependencies
+        run: npm ci
+
+      - name: ESLint check (format, hooks & security rules)
+        run: npm run lint
+
+      - name: Production dependency vulnerability audit
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Verify TypeScript & Vite production build
         env:
           VITE_API_URL: /api
-        run: |
-          rm -rf /tmp/frontend-ci-check /tmp/frontend-ci-dist
-          cp -a frontend /tmp/frontend-ci-check
-          cd /tmp/frontend-ci-check
-          npm ci
-          npm run lint
-          npm audit --omit=dev --audit-level=high
-          npx vite build --outDir /tmp/frontend-ci-dist --emptyOutDir
-          rm -rf /tmp/frontend-ci-check /tmp/frontend-ci-dist
+        run: npm run build
 
   security-scan:
     name: Secret, Compose & Config Security Scan

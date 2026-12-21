@@ -59,7 +59,8 @@ export const DialogShell: React.FC<DialogShellProps> = ({
   if (!open) return null;
 
   const isDrawer = variant === "drawer";
-  const widthClass = size === "lg" ? "max-w-[820px]" : "max-w-[570px]";
+  const widthClass = size === "lg" ? "max-w-[860px]" : "max-w-[570px]";
+  const drawerWidthClass = size === "lg" ? "max-w-[600px]" : "max-w-[500px]";
 
   return (
     <div
@@ -80,7 +81,7 @@ export const DialogShell: React.FC<DialogShellProps> = ({
         tabIndex={-1}
         className={
           isDrawer
-            ? "animate-cg-fade flex h-full w-full max-w-[480px] flex-col border-s border-[var(--line)] bg-[var(--paper)] text-[var(--ink)] shadow-dialog outline-none"
+            ? `animate-cg-fade flex h-full w-full ${drawerWidthClass} flex-col border-s border-[var(--line)] bg-[var(--paper)] text-[var(--ink)] shadow-dialog outline-none`
             : `animate-cg-fade flex max-h-[88dvh] w-full ${widthClass} flex-col overflow-hidden rounded-[17px] border border-[var(--line)] bg-[var(--paper)] text-[var(--ink)] shadow-dialog outline-none`
         }
       >

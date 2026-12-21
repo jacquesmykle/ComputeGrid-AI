@@ -62,7 +62,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-[var(--bg)] text-[var(--ink)]">
+    <div className="cg-app-shell">
       <header className="cg-top">
         <div className="cg-wrap cg-nav">
           <div className="cg-brand">
@@ -89,7 +89,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         </div>
       </header>
 
-      <main className="flex flex-1 items-center justify-center px-4 py-10">
+      <main className="flex flex-1 items-center justify-center overflow-y-auto px-4 py-10">
         <section className="cg-panel w-full max-w-[430px] p-[28px]" aria-label="התחברות ללוח הבקרה">
           <div className="flex items-center gap-3">
             <span className="flex h-10 w-10 items-center justify-center rounded-[10px] bg-[var(--tint)] text-[var(--accent)]">

@@ -11,13 +11,17 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
+import type { TaskType } from "./types";
 import { useClusterSocket } from "./hooks/useClusterSocket";
 import { LoginScreen } from "./components/LoginScreen";
 import { KpiOverview } from "./components/KpiOverview";
 import { EndpointMap } from "./components/EndpointMap";
+import { MaintenanceBacklogPanel } from "./components/MaintenanceBacklogPanel";
 import { JobsPanel } from "./components/JobsPanel";
+import { ServerAgentPanel } from "./components/ServerAgentPanel";
 import { EnergyPanel } from "./components/EnergyPanel";
 import { AgentLogPanel } from "./components/AgentLogPanel";
+import { NodeHealthDrawer } from "./components/NodeHealthDrawer";
 import { FinalReportModal } from "./components/FinalReportModal";
 import { NewJobDialog } from "./components/NewJobDialog";
 import { SimulationDialog } from "./components/SimulationDialog";
@@ -28,17 +32,19 @@ import { Ltr } from "./components/ui/Ltr";
 import { DashboardSkeleton } from "./components/ui/Skeleton";
 import { roleLabelHe, siteLabelHe } from "./utils/hebrewFormat";
 
-export type NavTab = "overview" | "nodes" | "jobs" | "energy" | "logs";
+export type NavTab = "overview" | "nodes" | "maintenance" | "jobs" | "servers" | "energy" | "logs";
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string }> = [
   { id: "overview", label: "סקירה" },
   { id: "nodes", label: "עמדות" },
+  { id: "maintenance", label: "תחזוקה" },
   { id: "jobs", label: "משימות" },
+  { id: "servers", label: "שרתי DC" },
   { id: "energy", label: "אנרגיה" },
   { id: "logs", label: "יומן החלטות" },
 ];
 
-const TAB_ORDER: NavTab[] = ["overview", "nodes", "jobs", "energy", "logs"];
+const TAB_ORDER: NavTab[] = ["overview", "nodes", "maintenance", "jobs", "servers", "energy", "logs"];
 
 function BrandMark() {
   return (
@@ -64,7 +70,19 @@ export default function App() {
     login,
     logout,
     refreshState,
+    refreshV2Panels,
     submitGoal,
+    createJob,
+    fetchNodeHealth,
+    retestNode,
+    acknowledgeIncident,
+    injectOrClearFault,
+    toggleProtectedSession,
+    fetchJobOutputs,
+    fetchDemandDetail,
+    fetchDemandOutputs,
+    comparePlacements,
+    simulateEnterprise20k,
     resetLab,
     simulateUserReturn,
     triggerLocalReclaim,
@@ -88,9 +106,10 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("overview");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
-  const [selectedDecisionId, setSelectedDecisionId] = useState<number | null>(null);
   const [newJobOpen, setNewJobOpen] = useState(false);
+  const [newJobInitialTaskType, setNewJobInitialTaskType] = useState<TaskType | null>(null);
   const [simDialogOpen, setSimDialogOpen] = useState(false);
+  const [simDialogInitialTab, setSimDialogInitialTab] = useState<"lab" | "enterprise20k">("lab");
   const [killConfirmOpen, setKillConfirmOpen] = useState(false);
   const [killBusy, setKillBusy] = useState(false);
   const [reauthUsername, setReauthUsername] = useState("admin");
@@ -116,13 +135,18 @@ export default function App() {
     }
   }, [tone]);
 
-  // Live lookup of selected job so JobDetailDialog never freezes on a stale snapshot
+  // Live lookups so drawers & modals never freeze on stale snapshots
+  const selectedNode = useMemo(
+    () => (selectedNodeId ? state.nodes.find((n) => n.node_id === selectedNodeId) ?? null : null),
+    [state.nodes, selectedNodeId]
+  );
+
   const selectedJob = useMemo(
     () => (selectedJobId ? state.jobs.find((j) => j.id === selectedJobId) ?? null : null),
     [state.jobs, selectedJobId]
   );
 
-  // Preserve keyboard shortcuts 1-5 when not typing in inputs or inside any open modal
+  // Keyboard shortcuts 1-7 when not typing or inside any open modal/drawer
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (state.authRequired || state.authChecking) return;
@@ -161,8 +185,27 @@ export default function App() {
   const userRole = state.currentUser?.role ?? "viewer";
   const canOperate = userRole === "operator" || userRole === "admin";
   const isAdmin = userRole === "admin";
+  const canRunLab = state.labInjectorsEnabled && canOperate;
   const isGatewayTopology =
     state.deploymentTopology === "two_site_demo" || state.deploymentTopology === "esxi_two_site";
+
+  const openIncidentsBadge =
+    state.fleetSummaryV2?.maintenance_backlog_count ??
+    state.maintenanceIncidents.filter((i) => i.status !== "resolved").length;
+
+  const activeDemandsBadge = state.demands.filter(
+    (d) => d.status === "submitted" || d.status === "queued" || d.status === "running"
+  ).length;
+
+  const handleOpenNewJob = (taskType?: TaskType) => {
+    setNewJobInitialTaskType(taskType ?? null);
+    setNewJobOpen(true);
+  };
+
+  const handleOpenSimDialog = (initial: "lab" | "enterprise20k") => {
+    setSimDialogInitialTab(initial);
+    setSimDialogOpen(true);
+  };
 
   const handleTogglePowerCap = async (watts = 320) => {
     if (state.policy.max_cluster_power_watts != null && state.policy.max_cluster_power_watts === watts) {
@@ -218,8 +261,8 @@ export default function App() {
 
   if (state.authChecking) {
     return (
-      <div className="min-h-screen bg-[var(--bg)] pb-[56px] text-[var(--ink)]">
-        <main className="cg-wrap pt-8">
+      <div className="cg-app-shell">
+        <main className="cg-main">
           <DashboardSkeleton />
         </main>
       </div>
@@ -240,8 +283,8 @@ export default function App() {
   const emergencyAckEntries = Object.entries(state.policy.emergency_stop_acks || {});
 
   return (
-    <div className="min-h-screen bg-[var(--bg)] pb-[56px] text-[var(--ink)]">
-      {/* Quiet Horizontal RTL Top Header (70px, matching ComputeGrid-Reference.html) */}
+    <div className="cg-app-shell">
+      {/* Always-Pinned Horizontal RTL Top Header */}
       <header className="cg-top">
         <div className="cg-wrap cg-nav">
           <button
@@ -265,7 +308,17 @@ export default function App() {
                   className={isActive ? "on" : ""}
                   aria-current={isActive ? "page" : undefined}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {item.id === "maintenance" && openIncidentsBadge > 0 && (
+                    <span className="cg-nav-badge" aria-label={`${openIncidentsBadge} תקלות פתוחות`}>
+                      <Ltr>{openIncidentsBadge}</Ltr>
+                    </span>
+                  )}
+                  {item.id === "servers" && activeDemandsBadge > 0 && (
+                    <span className="cg-nav-badge blue" aria-label={`${activeDemandsBadge} דרישות פעילות`}>
+                      <Ltr>{activeDemandsBadge}</Ltr>
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -280,21 +333,17 @@ export default function App() {
               {state.connected ? "מחובר" : "מנותק"}
             </span>
 
-            {state.labInjectorsEnabled && canOperate && (
-              <>
-                <span className="cg-inline-div" aria-hidden="true" />
-                <button
-                  type="button"
-                  onClick={() => setSimDialogOpen(true)}
-                  className="cg-btn plain"
-                  aria-label="סימולציה ופקדי מעבדה"
-                >
-                  <FlaskConical className="h-[17px] w-[17px]" aria-hidden="true" />
-                  <span>סימולציה</span>
-                  <ChevronDown className="h-[15px] w-[15px]" aria-hidden="true" />
-                </button>
-              </>
-            )}
+            <span className="cg-inline-div" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => handleOpenSimDialog(canRunLab ? "lab" : "enterprise20k")}
+              className="cg-btn plain"
+              aria-label="סימולציה ופקדי מעבדה"
+            >
+              <FlaskConical className="h-[17px] w-[17px]" aria-hidden="true" />
+              <span>סימולציה</span>
+              <ChevronDown className="h-[15px] w-[15px]" aria-hidden="true" />
+            </button>
 
             <button
               type="button"
@@ -312,7 +361,7 @@ export default function App() {
 
             {state.currentUser && (
               <span
-                className="hidden items-center gap-1.5 rounded-[8px] border border-[var(--line)] bg-[var(--wash)] px-2.5 py-1 text-[12px] text-[var(--muted)] min-[1360px]:inline-flex"
+                className="hidden items-center gap-1.5 rounded-[8px] border border-[var(--line)] bg-[var(--wash)] px-2.5 py-1 text-[12px] text-[var(--muted)] min-[1420px]:inline-flex"
                 title={`מחובר כ-${state.currentUser.username} (${state.currentUser.role})`}
               >
                 <UserCheck className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
@@ -347,91 +396,92 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Centered Workspace (max-width: 1320px) */}
-      <main className="cg-wrap">
-        {/* Error / Disconnect Recovery Banner */}
-        {state.error && (
-          <div
-            role="alert"
-            className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--badline)] bg-[var(--paper)] px-4 py-3 text-[14px] text-[var(--bad)]"
-          >
-            <span>{state.error}</span>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void refreshState()}
-              icon={<RefreshCw className="h-4 w-4" />}
-            >
-              נסה שוב
-            </Button>
-          </div>
-        )}
-
-        {/* Active Latched Emergency Stop Notice Banner */}
-        {state.policy.kill_switch_active && (
-          <div
-            role="status"
-            className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--badline)] bg-[color-mix(in_srgb,var(--bad)_7%,var(--paper))] px-4 py-3 text-[14px] text-[var(--bad)]"
-          >
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 font-semibold">
-                <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>
-                  עצירת חירום ננעלה — כל משימות העיבוד הופסקו והצעות העיבוד בוטלו עד לשחרור מאומת של מנהל מערכת.
-                </span>
+      {/* Pinned Critical Banners (Error / Latched Emergency Stop) */}
+      {(state.error || state.policy.kill_switch_active) && (
+        <div className="shrink-0 bg-[var(--bg)]">
+          <div className="cg-wrap">
+            {state.error && (
+              <div
+                role="alert"
+                className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--badline)] bg-[var(--paper)] px-4 py-2.5 text-[14px] text-[var(--bad)]"
+              >
+                <span>{state.error}</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void refreshState()}
+                  icon={<RefreshCw className="h-4 w-4" />}
+                >
+                  נסה שוב
+                </Button>
               </div>
-              {emergencyAckEntries.length > 0 && (
-                <div className="flex flex-wrap items-center gap-3 text-[13px]">
-                  <span>סטטוס שערים:</span>
-                  {emergencyAckEntries.map(([sid, ack]) => {
-                    const label =
-                      ack?.status === "acknowledged"
-                        ? "אושר"
-                        : ack?.status === "unconfirmed_unreachable" || ack?.status === "unverified_disconnected"
-                          ? "לא אומתה (מנותק)"
-                          : "התבקשה עצירה";
-                    return (
-                      <span key={sid} className="rounded-[6px] border border-[var(--badline)] px-2 py-0.5">
-                        {siteLabelHe(sid)}: {label}
-                      </span>
-                    );
-                  })}
+            )}
+
+            {state.policy.kill_switch_active && (
+              <div
+                role="status"
+                className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--badline)] bg-[color-mix(in_srgb,var(--bad)_7%,var(--paper))] px-4 py-2.5 text-[14px] text-[var(--bad)]"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      עצירת חירום ננעלה — כל משימות העיבוד הופסקו והצעות העיבוד בוטלו עד לשחרור מאומת של מנהל מערכת.
+                    </span>
+                  </div>
+                  {emergencyAckEntries.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-3 text-[13px]">
+                      <span>סטטוס שערים:</span>
+                      {emergencyAckEntries.map(([sid, ack]) => {
+                        const label =
+                          ack?.status === "acknowledged"
+                            ? "אושר"
+                            : ack?.status === "unconfirmed_unreachable" || ack?.status === "unverified_disconnected"
+                              ? "לא אומתה (מנותק)"
+                              : "התבקשה עצירה";
+                        return (
+                          <span key={sid} className="rounded-[6px] border border-[var(--badline)] px-2 py-0.5">
+                            {siteLabelHe(sid)}: {label}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-            {isAdmin && (
-              <Button variant="danger" size="sm" onClick={openKillDialog}>
-                שחרור עצירת חירום
-              </Button>
+                {isAdmin && (
+                  <Button variant="danger" size="sm" onClick={openKillDialog}>
+                    שחרור עצירת חירום
+                  </Button>
+                )}
+              </div>
             )}
           </div>
-        )}
+        </div>
+      )}
 
+      {/* Main Viewport Workspace (Each page pins its info headers & scrolls cleanly with hidden scrollbars) */}
+      <main className="cg-main">
         {state.loading ? (
           <DashboardSkeleton />
         ) : (
           <>
             {activeTab === "overview" && (
               <KpiOverview
+                connected={state.connected}
                 nodes={state.nodes}
                 sites={state.sites}
-                siteScope={state.siteScope}
-                onChangeSiteScope={setSiteScope}
                 jobs={state.jobs}
-                energySnapshots={state.energySnapshots}
-                accounting={state.accounting}
-                agentLogs={state.agentLogs}
                 policy={state.policy}
                 deploymentTopology={state.deploymentTopology}
                 topologyDisclosureHe={state.topologyDisclosureHe}
+                fleetSummaryV2={state.fleetSummaryV2}
+                demands={state.demands}
+                serverAgents={state.serverAgents}
                 canOperate={canOperate}
-                onOpenNewJob={() => setNewJobOpen(true)}
+                onOpenNewJob={handleOpenNewJob}
                 onNavigate={setActiveTab}
+                onSelectNode={setSelectedNodeId}
                 onSelectJob={(job) => setSelectedJobId(job.id)}
-                onOpenDecision={(id) => {
-                  setSelectedDecisionId(id);
-                  setActiveTab("logs");
-                }}
               />
             )}
 
@@ -441,17 +491,23 @@ export default function App() {
                 sites={state.sites}
                 siteScope={state.siteScope}
                 onChangeSiteScope={setSiteScope}
-                selectedNodeId={selectedNodeId}
                 onSelectNode={setSelectedNodeId}
-                onFetchNodeDetail={fetchNodeDetail}
-                onSimulateUserReturn={simulateUserReturn}
-                onTriggerLocalReclaim={triggerLocalReclaim}
-                onSetNodePresence={setNodePresence}
-                onSimulateNodeOffline={simulateNodeOffline}
-                onSetNodePower={setNodePower}
-                onSetNodeAvailable={setNodeAvailable}
-                isGatewayTopology={isGatewayTopology}
-                labControlsAllowed={state.labInjectorsEnabled && canOperate}
+                topologyDisclosureHe={state.topologyDisclosureHe}
+              />
+            )}
+
+            {activeTab === "maintenance" && (
+              <MaintenanceBacklogPanel
+                incidents={state.maintenanceIncidents}
+                potential={state.maintenancePotential ?? state.fleetSummaryV2?.potential ?? null}
+                sites={state.sites}
+                siteScope={state.siteScope}
+                onChangeSiteScope={setSiteScope}
+                canOperate={canOperate}
+                onSelectNode={setSelectedNodeId}
+                onAcknowledgeIncident={acknowledgeIncident}
+                onRetestNode={retestNode}
+                onRefresh={() => refreshV2Panels()}
                 topologyDisclosureHe={state.topologyDisclosureHe}
               />
             )}
@@ -460,12 +516,24 @@ export default function App() {
               <JobsPanel
                 jobs={state.jobs}
                 benchmark={state.latestBenchmark}
+                fleetSummaryV2={state.fleetSummaryV2}
                 canOperate={canOperate}
                 onUpdatePriority={updateJobPriority}
                 onRunBenchmark={() => runBenchmark(500, 90)}
                 onOpenReport={(jobId) => openFinalReport(jobId)}
-                onOpenNewJob={() => setNewJobOpen(true)}
+                onOpenNewJob={() => handleOpenNewJob()}
                 onSelectJob={(job) => setSelectedJobId(job.id)}
+                topologyDisclosureHe={state.topologyDisclosureHe}
+              />
+            )}
+
+            {activeTab === "servers" && (
+              <ServerAgentPanel
+                serverAgents={state.serverAgents}
+                demands={state.demands}
+                onFetchDemandDetail={fetchDemandDetail}
+                onFetchDemandOutputs={fetchDemandOutputs}
+                onRefresh={() => refreshV2Panels()}
                 topologyDisclosureHe={state.topologyDisclosureHe}
               />
             )}
@@ -482,10 +550,9 @@ export default function App() {
                 isAdmin={isAdmin}
                 onUpdateTariff={(tariff) => updatePolicySettings({ tariff_ils_per_kwh: tariff })}
                 onSimulateOrgScale={simulateOrgScale}
-                onSelectNode={(nodeId) => {
-                  setSelectedNodeId(nodeId);
-                  setActiveTab("nodes");
-                }}
+                onComparePlacements={comparePlacements}
+                onOpenEnterprise20k={() => handleOpenSimDialog("enterprise20k")}
+                onSelectNode={setSelectedNodeId}
                 topologyDisclosureHe={state.topologyDisclosureHe}
               />
             )}
@@ -497,8 +564,6 @@ export default function App() {
                 sites={state.sites}
                 siteScope={state.siteScope}
                 onChangeSiteScope={setSiteScope}
-                initialSelectedDecisionId={selectedDecisionId}
-                onClearInitialSelection={() => setSelectedDecisionId(null)}
                 topologyDisclosureHe={state.topologyDisclosureHe}
               />
             )}
@@ -506,24 +571,56 @@ export default function App() {
         )}
       </main>
 
-      {/* Dialogs */}
+      {/* Shared Global 8-Check Workstation Health Drawer */}
+      <NodeHealthDrawer
+        node={selectedNode}
+        onClose={() => setSelectedNodeId(null)}
+        canOperate={canOperate}
+        labControlsAllowed={canRunLab}
+        isGatewayTopology={isGatewayTopology}
+        onFetchNodeHealth={fetchNodeHealth}
+        onFetchNodeDetail={fetchNodeDetail}
+        onRetestNode={retestNode}
+        onAcknowledgeIncident={acknowledgeIncident}
+        onInjectOrClearFault={injectOrClearFault}
+        onToggleProtectedSession={toggleProtectedSession}
+        onTriggerLocalReclaim={triggerLocalReclaim}
+        onSimulateUserReturn={simulateUserReturn}
+        onSetNodePresence={setNodePresence}
+        onSetNodeAvailable={setNodeAvailable}
+        onSetNodePower={setNodePower}
+        onSimulateNodeOffline={simulateNodeOffline}
+      />
+
+      {/* Dialogs (keyed on open state so initialTaskType / initialTab initialize cleanly without effect cascades) */}
       <NewJobDialog
+        key={newJobOpen ? `job-open-${newJobInitialTaskType ?? "default"}` : "job-closed"}
         open={newJobOpen}
-        onClose={() => setNewJobOpen(false)}
+        onClose={() => {
+          setNewJobOpen(false);
+          setNewJobInitialTaskType(null);
+        }}
+        initialTaskType={newJobInitialTaskType}
         planner={state.planner}
         sites={state.sites}
+        nodes={state.nodes}
+        registeredExecutors={state.registeredExecutors}
         killSwitchActive={state.policy.kill_switch_active}
         onSubmitGoal={submitGoal}
+        onCreateJob={createJob}
       />
 
       <SimulationDialog
+        key={simDialogOpen ? `sim-open-${simDialogInitialTab}` : "sim-closed"}
         open={simDialogOpen}
+        initialTab={simDialogInitialTab}
         onClose={() => setSimDialogOpen(false)}
         nodes={state.nodes}
         sites={state.sites}
         policy={state.policy}
         planner={state.planner}
         isGatewayTopology={isGatewayTopology}
+        canRunLab={canRunLab}
         isAdmin={isAdmin}
         onResetLab={resetLab}
         onAdvanceClock={advanceLabClock}
@@ -533,6 +630,8 @@ export default function App() {
         onDisconnectSite={disconnectSite}
         onReconnectSite={reconnectSite}
         onOverloadSite={overloadSite}
+        onInjectOrClearFault={injectOrClearFault}
+        onToggleProtectedSession={toggleProtectedSession}
         onSetPowerCap={handleTogglePowerCap}
         onClearPowerCap={handleClearPowerCap}
         onRunBenchmark={async () => {
@@ -540,12 +639,14 @@ export default function App() {
           setActiveTab("jobs");
         }}
         onOpenReport={() => openFinalReport()}
+        onSimulateEnterprise20k={simulateEnterprise20k}
       />
 
       <JobDetailDialog
         job={selectedJob}
         onClose={() => setSelectedJobId(null)}
         onOpenReport={(jobId) => openFinalReport(jobId)}
+        onFetchJobOutputs={fetchJobOutputs}
       />
 
       <DialogShell
@@ -635,7 +736,7 @@ export default function App() {
         onClose={() => setReportModalOpen(false)}
       />
 
-      {/* Restrained Reference-Styled Toast Stack */}
+      {/* Toast Stack */}
       {state.toasts.length > 0 && (
         <div
           aria-live="polite"
