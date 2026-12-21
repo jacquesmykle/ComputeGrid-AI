@@ -11,9 +11,9 @@ Target Hypervisor: **`192.168.2.201` (`ESXi S2 WZP222208G2` / `Mador430-ESX-lab`
 
 | VM Name | Role | Recommended Sizing | Constrained Sizing | Network Ports |
 | :--- | :--- | :--- | :--- | :--- |
-| **`cg-lab-allinone` (`192.168.2.210`, existing)** | **Master Server**: Caddy HTTPS, FastAPI Master (`AUTH_MODE=enforced`), PostgreSQL 16, Redis 7, internal Prometheus (`127.0.0.1:9090`), host Ollama (`qwen2.5:7b`) | Existing `16 vCPU`, `48 GB RAM`, `120 GB SSD` | `8 vCPU`, `24 GB RAM` | Inbound: `TCP 443`, `TCP 80` (redirect), `TCP 22` (SSH). Blocked externally: `8000`, `5432`, `6379`, `9090`, `11434`, `/metrics` (HTTP 403). |
-| **`cg-site-a` (clean Ubuntu 24.04 VM)** | **Site A (`אתר א׳`)**: Site A Gateway (`:8101` localhost) + 5 isolated endpoint containers (`WS-01`, `WS-02`, `WS-05`, `WS-07`, `WS-09`) | `8 vCPU`, `16 GiB RAM`, `40 GB SSD` | `4 vCPU`, `8 GiB RAM` (set `AGENT_CAPABLE_CPUS=1.0`, `AGENT_CAPABLE_MEM=1280m`, `AGENT_WEAK_CPUS=0.5`, `AGENT_WEAK_MEM=1024m`) | Outbound ONLY: `TCP 443` (`wss://192-168-2-210.sslip.io/ws/gateway/SITE-A`). Inbound: `TCP 22` (SSH) only. |
-| **`cg-site-b` (clean Ubuntu 24.04 VM)** | **Site B (`אתר ב׳`)**: Site B Gateway (`:8102` localhost) + 5 isolated endpoint containers (`WS-03`, `WS-04`, `WS-06`, `WS-08`, `WS-10`) | `8 vCPU`, `16 GiB RAM`, `40 GB SSD` | `4 vCPU`, `8 GiB RAM` (same constrained env overrides) | Outbound ONLY: `TCP 443` (`wss://192-168-2-210.sslip.io/ws/gateway/SITE-B`). Inbound: `TCP 22` (SSH) only. |
+| **`cg-lab-allinone` (`192.168.2.210`, VMID 46)** | **Master Server**: Caddy HTTPS, FastAPI Master (`AUTH_MODE=enforced`), PostgreSQL 16, Redis 7, internal Prometheus (`127.0.0.1:9090`), host Ollama (`qwen2.5:7b`), GitHub Actions runner (`cg-esxi-lab-210`) | `16 vCPU`, `48 GiB RAM`, `120 GB Thin SSD` | `8 vCPU`, `24 GiB RAM` | Inbound: `TCP 443`, `TCP 80` (redirect), `TCP 22` (SSH). Blocked externally: `8000`, `5432`, `6379`, `9090`, `11434`, `/metrics` (HTTP 403). |
+| **`cg-site-a` (`192.168.2.211`, VMID 47, clean Ubuntu 24.04)** | **Site A (`אתר א׳`)**: Site A Gateway (`:8101` localhost) + 5 isolated endpoint containers (`WS-01`, `WS-02`, `WS-05`, `WS-07`, `WS-09`) | `8 vCPU`, `16 GiB RAM`, `60 GB Thin SSD` | `4 vCPU`, `8 GiB RAM` (set `AGENT_CAPABLE_CPUS=1.0`, `AGENT_CAPABLE_MEM=1280m`, `AGENT_WEAK_CPUS=0.5`, `AGENT_WEAK_MEM=1024m`) | Outbound ONLY: `TCP 443` (`wss://192-168-2-210.sslip.io/ws/gateway/SITE-A`). Inbound: `TCP 22` (SSH) only. |
+| **`cg-site-b` (`192.168.2.212`, VMID 48, clean Ubuntu 24.04)** | **Site B (`אתר ב׳`)**: Site B Gateway (`:8102` localhost) + 5 isolated endpoint containers (`WS-03`, `WS-04`, `WS-06`, `WS-08`, `WS-10`) | `8 vCPU`, `16 GiB RAM`, `60 GB Thin SSD` | `4 vCPU`, `8 GiB RAM` (same constrained env overrides) | Outbound ONLY: `TCP 443` (`wss://192-168-2-210.sslip.io/ws/gateway/SITE-B`). Inbound: `TCP 22` (SSH) only. |
 
 > **Why clean Ubuntu 24.04 VMs for `cg-site-a` and `cg-site-b`?**
 > Provisioning fresh VMs avoids accidentally duplicating the Master's existing SQLite database, Caddy private keys, `.env` secrets, and GitHub Actions self-hosted runner registration (`cg-esxi-lab-210`).
@@ -99,14 +99,20 @@ On **each** clean Ubuntu 24.04 VM (`cg-site-a` and `cg-site-b`):
      curl -s http://127.0.0.1:8102/readyz
      ```
 
-### Phase D — Instant Rollback Plan
-Because `cg_caddy_data`, `cg_caddy_config`, and `cg_sqlite_data` are never removed and `docker-compose.prod.yml` is preserved unchanged:
+### Phase D — Automated Three-VM CI/CD Deployments (GitHub Actions)
+Every push to `main` runs `CI Checks` (`.github/workflows/pr-checks.yml`) followed by `Build, Push & Deploy` (`.github/workflows/deploy.yml`):
+1. Builds & pushes immutable commit-SHA + `latest` images to GHCR (`computegrid-backend`, `computegrid-agent`, `computegrid-gateway`).
+2. On the self-hosted runner (`cg-esxi-lab-210`), auto-detects `.env.master`, rolls out `docker-compose.master.yml`, verifies `/api/health`, and runs `python -m backend.app.migrations.cli upgrade`.
+3. Iterates `.site_deploy_targets` (`192.168.2.211` `site-a` and `192.168.2.212` `site-b`) over SSH using `/home/computegrid/.ssh/site_deploy_ed25519`, pulls matching SHA images, updates `docker-compose.site.yml`, and verifies each Site Gateway's `/readyz`.
+
+### Phase E — Instant Rollback Plan
+Because `cg_caddy_data`, `cg_caddy_config`, and `cg_sqlite_data` are never removed, `/home/computegrid/backups/computegrid_pre_migration.db` and `computegrid_pg_post_cutover.sql.gz` are preserved, and `docker-compose.prod.yml` is untouched:
 ```bash
 # On 192.168.2.210:
 docker compose --env-file .env.master -f docker-compose.master.yml down
 docker compose -f docker-compose.prod.yml up -d
 ```
-And if needed, revert the ESXi VM snapshot `pre-two-site-cutover`.
+And if needed, revert the ESXi VM snapshot `pre-two-site-migration` (id `8`) on `cg-lab-allinone` and power off `cg-site-a` / `cg-site-b`.
 
 ---
 

@@ -18,12 +18,12 @@ flowchart TB
         PROM["cg-prometheus (127.0.0.1:9090)<br/>Internal /metrics scrape"] --> BE
     end
 
-    subgraph SITE_A_VM["VM 2: Clean cg-site-a (Ubuntu 24.04)"]
+    subgraph SITE_A_VM["VM 2: Clean cg-site-a (192.168.2.211 · Ubuntu 24.04 · 8 vCPU / 16 GiB)"]
         GWA["cg-gateway-SITE-A (:8101)<br/>Multiplexed WSS Uplink + Offer Cache"] -->|"Outbound WSS 443<br/>/ws/gateway/SITE-A"| PROXY
         A_AGENTS["Isolated site_local_net (internal)<br/>WS-01, WS-02 (compute_only)<br/>WS-05, WS-09 (energy_only)<br/>WS-07 (protected · critical)"] <--> GWA
     end
 
-    subgraph SITE_B_VM["VM 3: Clean cg-site-b (Ubuntu 24.04)"]
+    subgraph SITE_B_VM["VM 3: Clean cg-site-b (192.168.2.212 · Ubuntu 24.04 · 8 vCPU / 16 GiB)"]
         GWB["cg-gateway-SITE-B (:8102)<br/>Multiplexed WSS Uplink + Offer Cache"] -->|"Outbound WSS 443<br/>/ws/gateway/SITE-B"| PROXY
         B_AGENTS["Isolated site_local_net (internal)<br/>WS-03, WS-04, WS-10 (compute_only)<br/>WS-06 (energy_only)<br/>WS-08 (protected · MANAGER_ROLE)"] <--> GWB
     end
@@ -47,7 +47,7 @@ flowchart TB
 1. **Endpoint-First Local Policy:** Every endpoint agent independently resolves `policy_group`, `hardware_class`, live presence, local user overrides (`״אני חוזר לעבוד״`), thermal/RAM/CPU vetoes, and privacy-preserving 15-minute bucket schedule forecasts — even when Master and Gateway are completely unreachable.
 2. **Offer-Driven Compute Only:** In gateway topologies (`two_site_demo`, `esxi_two_site`), Master never dispatches work to a node without a fresh, unexpired `ComputeOffer` from a `compute_only` capable workstation. Remote power commands (`sleep`/`shutdown`) from Master or AI Orchestrator are rejected (`REMOTE_POWER_CONTROL_DISABLED`).
 3. **Physical Power Safety:** Both `ALLOW_REAL_OS_SHUTDOWN` and `ALLOW_REAL_OS_SLEEP` are hard-disabled (`false`) in Docker, ESXi lab VMs, local dev, and CI. All local shutdown transitions execute via `SimulatedPowerProvider` and are visibly labeled `כבויה בהדמיה [סימולציה]`.
-4. **Durable Per-Document Results & Idempotency:** Workers compute real 384-dim normalized ONNX vectors (`intfloat/multilingual-e5-small`) and return per-document embeddings. Master persists each vector to `data/embeddings_output/{job_id}/{doc_id}.json` and commits unique `(job_id, doc_id)` rows in `document_results` BEFORE advancing progress counters. Partial chunk interruptions (e.g., 4/15 docs done before `״אני חוזר לעבוד״`) commit the 4 completed docs and dispatch only the remaining 11 `doc_ids`.
+4. **Durable Per-Document Results & Idempotency:** Workers compute real 384-dim normalized ONNX vectors (`intfloat/multilingual-e5-small`) and return per-document embeddings. Master persists each vector to its writable embeddings output directory (`cg_embeddings_data:/app/embeddings_output` in Docker; `data/embeddings_output/` natively) and commits unique `(job_id, doc_id)` rows in `document_results` BEFORE advancing progress counters. Partial chunk interruptions (e.g., 4/15 docs done before `״אני חוזר לעבוד״`) commit the 4 completed docs and dispatch only the remaining 11 `doc_ids`.
 5. **Authentication & Latched Emergency Stop:**
    - Live environments enforce `AUTH_MODE=enforced` with a Hebrew RTL login screen and role-scoped permissions (`viewer`, `operator`, `admin`), separate `gateway` and `endpoint` machine tokens, and no unrestricted role switcher.
    - Emergency Stop latches durably in `system_policy_state`, tracks per-site acknowledgements (`אושר` / `לא אומתה`), refuses to clear on lab resets, and requires **fresh administrator re-authentication** to release.
