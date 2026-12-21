@@ -80,8 +80,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./data:/app/data
+      - ./data:/app/data:ro
       - ./models_cache:/app/models_cache:ro
+      - cg_embeddings_data:/app/embeddings_output
       - cg_sqlite_data:/app/legacy_sqlite:ro
     environment:
       HOST: "0.0.0.0"
@@ -111,6 +112,7 @@ services:
       ALLOW_REAL_OS_SLEEP: "false"
       ALLOW_REAL_OS_SHUTDOWN: "false"
       OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
+      EMBEDDINGS_OUTPUT_DIR: "/app/embeddings_output"
       TWO_SITE_INVENTORY_PATH: "/app/config/two_site_inventory.json"
     restart: unless-stopped
 
@@ -121,3 +123,4 @@ volumes:
   cg_pg_data:
   cg_redis_data:
   cg_prometheus_data:
+  cg_embeddings_data:

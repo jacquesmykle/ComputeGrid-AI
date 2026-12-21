@@ -468,7 +468,11 @@ async def gateway_websocket(ws: WebSocket, site_id: str) -> None:
             if frame.get("site_id") and frame.get("site_id") != site_id:
                 continue
             async with async_session_factory() as session:
-                await _handle_gateway_frame(session, site_id, frame)
+                try:
+                    await _handle_gateway_frame(session, site_id, frame)
+                except Exception:
+                    await session.rollback()
+                    logger.exception("Error processing gateway %s frame type=%s", site_id, frame.get("type"))
     except WebSocketDisconnect:
         await ws_hub.disconnect_gateway(site_id, ws)
         async with async_session_factory() as session:

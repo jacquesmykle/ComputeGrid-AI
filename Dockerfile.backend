@@ -15,7 +15,7 @@ RUN pip install --no-cache-dir -r /app/backend/requirements.txt
 COPY --chown=appuser:appuser backend /app/backend
 COPY --chown=appuser:appuser config /app/config
 COPY --chown=appuser:appuser data /app/data
-RUN mkdir -p /app/db && chown -R appuser:appuser /app/db
+RUN mkdir -p /app/db /app/embeddings_output && chown -R appuser:appuser /app/db /app/embeddings_output
 
 USER appuser
 

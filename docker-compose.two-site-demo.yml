@@ -129,8 +129,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./data:/app/data
+      - ./data:/app/data:ro
       - ./models_cache:/app/models_cache:ro
+      - cg_demo_embeddings_data:/app/embeddings_output
     environment:
       HOST: "0.0.0.0"
       PORT: "8000"
@@ -153,6 +154,7 @@ services:
       ALLOW_REAL_OS_SLEEP: "false"
       ALLOW_REAL_OS_SHUTDOWN: "false"
       OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
+      EMBEDDINGS_OUTPUT_DIR: "/app/embeddings_output"
       TWO_SITE_INVENTORY_PATH: "/app/config/two_site_inventory.json"
     restart: unless-stopped
 
@@ -309,3 +311,4 @@ volumes:
   cg_demo_pg_data:
   cg_demo_caddy_data:
   cg_demo_caddy_config:
+  cg_demo_embeddings_data:
