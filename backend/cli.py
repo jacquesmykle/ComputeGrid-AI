@@ -663,7 +663,7 @@ def run_acceptance_scenarios(
             timeout=15.0,
         )
         v_cli.login()
-        vr = v_cli.post("/api/nodes/WS-15/retest")
+        vr = v_cli.post("/api/v2/nodes/WS-15/retest")
         viewer_blocked = vr.status_code == 403
         v_cli.close()
 

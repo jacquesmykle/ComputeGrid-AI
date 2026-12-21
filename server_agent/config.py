@@ -44,7 +44,7 @@ class ServerAgentSettings(BaseSettings):
         validation_alias=AliasChoices("ALLOWED_SITES_CSV", "SERVER_AGENT_ALLOWED_SITES"),
     )
     max_offload_clearance: str = "confidential"  # public < internal < confidential < restricted
-    min_items_to_offload: int = 1
+    min_items_to_offload: int = 2
 
     @property
     def allowed_sites_list(self) -> list[str]:

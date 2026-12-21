@@ -1165,6 +1165,10 @@ class ComputeEngine:
                     explicit_ids = json.loads(job.assigned_node_ids_json or "[]")
                 except Exception:
                     explicit_ids = []
+                try:
+                    pinned_ids = json.loads(job.explicit_node_ids_json or "[]")
+                except Exception:
+                    pinned_ids = []
 
                 chunks_res = await session.execute(
                     select(Chunk)
@@ -1175,9 +1179,14 @@ class ComputeEngine:
                 if not pending_chunks:
                     continue
 
-                # Use shared scheduler to rank currently eligible nodes
-                # Preserve explicit allowed_sites across all retries; allow cross-node failover in gateway mode
-                cand_filter = explicit_ids if (explicit_ids and not settings.is_gateway_topology) else None
+                # Use shared scheduler to rank currently eligible nodes.
+                # Prefer explicit pinned node_ids when eligible; automatically fail over to other eligible donors
+                # within allowed_sites if pinned targets are unavailable (e.g. preempted by local user reclaim).
+                cand_filter = (
+                    pinned_ids
+                    if pinned_ids
+                    else (explicit_ids if (explicit_ids and not settings.is_gateway_topology) else None)
+                )
                 plan = select_and_rank_targets(
                     all_nodes=all_nodes,
                     sites_by_id=sites_by_id,
@@ -1194,6 +1203,23 @@ class ComputeEngine:
                     job_power_cap_watts=job.power_cap_watts,
                     now_utc=now,
                 )
+                if not plan.selected_nodes and pinned_ids and settings.is_gateway_topology and not plan.cap_shortfall:
+                    plan = select_and_rank_targets(
+                        all_nodes=all_nodes,
+                        sites_by_id=sites_by_id,
+                        policy=policy,
+                        task_type=job.task_type,
+                        allowed_sites=effective_allowed_sites,
+                        candidate_node_ids=None,
+                        data_label=job.data_label,
+                        required_cpu_cores=job.required_cpu_cores,
+                        required_ram_gb=job.required_ram_gb,
+                        required_gpu_count=job.required_gpu_count,
+                        required_scratch_gb=job.required_scratch_gb,
+                        required_bandwidth_mbps=job.required_bandwidth_mbps,
+                        job_power_cap_watts=job.power_cap_watts,
+                        now_utc=now,
+                    )
 
                 if not plan.selected_nodes:
                     # Update explicit waiting reason transparently (never hide cap shortfall or site offline!)

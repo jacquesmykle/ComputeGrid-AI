@@ -257,6 +257,7 @@ async def lab_node_fault_control(
         raise HTTPException(status_code=404, detail=f"העמדה {node_id} לא נמצאה")
     if node.policy_group == "protected" or node.is_critical:
         raise HTTPException(status_code=403, detail="לא ניתן להזריק או לשנות תקלות בעמדה מוגנת.")
+    node_site_id = node.site_id
 
     if req.action == "inject":
         if not req.check_name:
@@ -293,7 +294,7 @@ async def lab_node_fault_control(
         db,
         actor=principal.username,
         actor_role=principal.role,
-        site_id=node.site_id,
+        site_id=node_site_id,
         action=f"lab_fault_{req.action}",
         target_node_id=node_id,
         approved=True,
@@ -317,8 +318,9 @@ async def lab_toggle_protected_session(
     node = await db.get(Node, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail=f"העמדה {node_id} לא נמצאה")
-    if node.policy_group == "protected" or node.is_critical:
-        raise HTTPException(status_code=403, detail="עמדה זו כבר מוגנת קבוע וחסומה להזרקות.")
+    if node.initial_cohort == "protected" or node.is_critical:
+        raise HTTPException(status_code=403, detail="עמדה זו מוגנת קבוע וחסומה להזרקות.")
+    node_site_id = node.site_id
 
     res = await dispatch_confirmed_lab_command(
         db,
@@ -331,7 +333,7 @@ async def lab_toggle_protected_session(
         db,
         actor=principal.username,
         actor_role=principal.role,
-        site_id=node.site_id,
+        site_id=node_site_id,
         action="lab_protected_session",
         target_node_id=node_id,
         approved=True,

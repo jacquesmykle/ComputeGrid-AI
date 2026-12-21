@@ -12,6 +12,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app import database
 from backend.app.auth import AuthPrincipal, require_lab_operator
 from backend.app.config import settings
 from backend.app.database import get_db
@@ -67,16 +68,16 @@ async def dispatch_confirmed_lab_command(
     resp_data: dict[str, Any] | None = None
     for _ in range(polls):
         await asyncio.sleep(0.2)
-        db.expire_all()
-        cur = await db.get(LabCommandRequest, req_id)
-        if cur and cur.status in {"applied", "rejected", "timed_out"}:
-            final_status = cur.status
-            if cur.response_json:
-                try:
-                    resp_data = json.loads(cur.response_json)
-                except Exception:
-                    resp_data = None
-            break
+        async with database.async_session_maker() as poll_sess:
+            cur = await poll_sess.get(LabCommandRequest, req_id)
+            if cur and cur.status in {"applied", "rejected", "timed_out"}:
+                final_status = cur.status
+                if cur.response_json:
+                    try:
+                        resp_data = json.loads(cur.response_json)
+                    except Exception:
+                        resp_data = None
+                break
 
     return {
         "request_id": req_id,
