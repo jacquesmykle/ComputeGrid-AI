@@ -298,50 +298,64 @@ class EndpointHealthProvider:
                     now_utc=now,
                 )
             )
-        elif not hw.memory_ok:
-            self._mem_pressure_streak += 1
-            if self._mem_pressure_streak >= self.pressure_debounce_samples:
-                fault_codes.append("INSUFFICIENT_FREE_RAM")
-                checks.append(
-                    self._make_check(
-                        check_name="memory_health",
-                        status="fail",
-                        severity="high",
-                        reason_code="INSUFFICIENT_FREE_RAM",
-                        reason_he=f"זיכרון פנוי נמוך מהסף הנדרש ({hw.available_ram_gb:.2f} GiB).",
-                        evidence_source=hw.telemetry_source,
-                        safe_remediation_he="פנה זיכרון RAM או הגדל מגבלת זיכרון למכולה והפעל בדיקה מחדש.",
-                        metrics={"available_ram_gb": hw.available_ram_gb, "enforceable_ram_gb": hw.enforceable_ram_gb},
-                        now_utc=now,
+        else:
+            is_energy_only = (policy is not None and policy.policy_group == "energy_only") or (
+                hw.hardware_class == "weak"
+            )
+            effective_mem_ok = (
+                (hw.available_ram_gb >= 0.10 and hw.ram_percent < 92.0) if is_energy_only else hw.memory_ok
+            )
+            if not effective_mem_ok:
+                self._mem_pressure_streak += 1
+                if self._mem_pressure_streak >= self.pressure_debounce_samples:
+                    fault_codes.append("INSUFFICIENT_FREE_RAM")
+                    checks.append(
+                        self._make_check(
+                            check_name="memory_health",
+                            status="fail",
+                            severity="high",
+                            reason_code="INSUFFICIENT_FREE_RAM",
+                            reason_he=f"זיכרון פנוי נמוך מהסף הנדרש ({hw.available_ram_gb:.2f} GiB).",
+                            evidence_source=hw.telemetry_source,
+                            safe_remediation_he="פנה זיכרון RAM או הגדל מגבלת זיכרון למכולה והפעל בדיקה מחדש.",
+                            metrics={
+                                "available_ram_gb": hw.available_ram_gb,
+                                "enforceable_ram_gb": hw.enforceable_ram_gb,
+                            },
+                            now_utc=now,
+                        )
                     )
-                )
+                else:
+                    checks.append(
+                        self._make_check(
+                            check_name="memory_health",
+                            status="pass",
+                            severity="low",
+                            reason_code="MEMORY_TRANSIENT_PRESSURE",
+                            reason_he="לחץ זיכרון רגעי במעקב debounce.",
+                            evidence_source=hw.telemetry_source,
+                            metrics={"available_ram_gb": hw.available_ram_gb},
+                            now_utc=now,
+                        )
+                    )
             else:
+                self._mem_pressure_streak = 0
                 checks.append(
                     self._make_check(
                         check_name="memory_health",
                         status="pass",
-                        severity="low",
-                        reason_code="MEMORY_TRANSIENT_PRESSURE",
-                        reason_he="לחץ זיכרון רגעי במעקב debounce.",
+                        severity="info",
+                        reason_code="MEMORY_HEALTHY",
+                        reason_he=(
+                            f"זיכרון תקין לעמדת חיסכון בחשמל ({hw.available_ram_gb:.2f}/{hw.enforceable_ram_gb:.2f} GiB)."
+                            if is_energy_only
+                            else f"זיכרון זמין תקין ({hw.available_ram_gb:.2f}/{hw.enforceable_ram_gb:.2f} GiB)."
+                        ),
                         evidence_source=hw.telemetry_source,
-                        metrics={"available_ram_gb": hw.available_ram_gb},
+                        metrics={"available_ram_gb": hw.available_ram_gb, "ram_percent": hw.ram_percent},
                         now_utc=now,
                     )
                 )
-        else:
-            self._mem_pressure_streak = 0
-            checks.append(
-                self._make_check(
-                    check_name="memory_health",
-                    status="pass",
-                    severity="info",
-                    reason_code="MEMORY_HEALTHY",
-                    reason_he=f"זיכרון זמין תקין ({hw.available_ram_gb:.2f}/{hw.enforceable_ram_gb:.2f} GiB).",
-                    evidence_source=hw.telemetry_source,
-                    metrics={"available_ram_gb": hw.available_ram_gb, "ram_percent": hw.ram_percent},
-                    now_utc=now,
-                )
-            )
 
         # 3. Disk Health
         disk_fault = self._injected_faults.get("disk_health")

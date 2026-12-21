@@ -562,6 +562,24 @@ class SiteGatewayService:
                 await asyncio.sleep(1.5)
                 continue
 
+            # Periodically relay authenticated gateway metrics over WSS regardless of busy agent traffic
+            # so Master's private Prometheus always gets fresh per-site gateway gauges without inbound site ports!
+            now_m = time.monotonic()
+            if (now_m - self._last_metrics_relay_mono) >= self.cfg.metrics_relay_interval_sec:
+                self._last_metrics_relay_mono = now_m
+                m_frame = make_gateway_frame(
+                    frame_type="gateway_metrics",
+                    site_id=self.site_id,
+                    boot_session_id=self.boot_session_id,
+                    seq=self._next_seq(),
+                    payload=self.get_health_summary(),
+                    ttl_sec=15.0,
+                )
+                m_frame["lab_epoch"] = self.lab_epoch
+                raw_m = json.dumps(m_frame, ensure_ascii=False)
+                await ws.send(raw_m)
+                self.bytes_sent += len(raw_m.encode("utf-8"))
+
             frame: dict[str, Any] | None = None
             async with self._lock:
                 while self._high_prio_buffer:
@@ -605,26 +623,12 @@ class SiteGatewayService:
                     raw_hb = json.dumps(hb, ensure_ascii=False)
                     await ws.send(raw_hb)
                     self.bytes_sent += len(raw_hb.encode("utf-8"))
-
-                    # Periodically relay authenticated gateway metrics over WSS so Master's private Prometheus
-                    # gets real per-site gateway gauges without opening inbound ports on Site VMs!
-                    now_m = time.monotonic()
-                    if (now_m - self._last_metrics_relay_mono) >= self.cfg.metrics_relay_interval_sec:
-                        self._last_metrics_relay_mono = now_m
-                        m_frame = make_gateway_frame(
-                            frame_type="gateway_metrics",
-                            site_id=self.site_id,
-                            boot_session_id=self.boot_session_id,
-                            seq=self._next_seq(),
-                            payload=self.get_health_summary(),
-                            ttl_sec=15.0,
-                        )
-                        m_frame["lab_epoch"] = self.lab_epoch
-                        raw_m = json.dumps(m_frame, ensure_ascii=False)
-                        await ws.send(raw_m)
-                        self.bytes_sent += len(raw_m.encode("utf-8"))
                 continue
 
+            # Assign monotonic wire sequence at actual transmit time so high-priority preemption never
+            # causes older normal-priority frames to appear out-of-order on Master.
+            frame["boot_session_id"] = self.boot_session_id
+            frame["seq"] = self._next_seq()
             raw = json.dumps(frame, ensure_ascii=False)
             await ws.send(raw)
             self.bytes_sent += len(raw.encode("utf-8"))
