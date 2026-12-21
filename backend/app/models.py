@@ -1,10 +1,10 @@
-"""SQLAlchemy 2.0 ORM models for ComputeGrid AI."""
+"""SQLAlchemy 2.0 ORM models for ComputeGrid AI (two-site, endpoint-owned policy & durable accounting)."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.database import Base
@@ -14,21 +14,87 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+class SchemaMigration(Base):
+    __tablename__ = "schema_migrations"
+
+    version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    description: Mapped[str] = mapped_column(String(256), nullable=False)
+    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class Site(Base):
+    __tablename__ = "sites"
+
+    site_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    display_name_he: Mapped[str] = mapped_column(String(128), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="Asia/Jerusalem")
+    gateway_connected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    gateway_last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    gateway_protocol_version: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    gateway_boot_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    max_power_watts: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_bandwidth_mbps: Mapped[float] = mapped_column(Float, nullable=False, default=100.0)
+    link_cost_score: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="disconnected")
+    outage_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reconnect_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
 class Node(Base):
     __tablename__ = "nodes"
 
     node_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    site_id: Mapped[str] = mapped_column(String(32), nullable=False, default="SITE-LOCAL", index=True)
     display_name_he: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="available")
     initial_state: Mapped[str] = mapped_column(String(32), nullable=False, default="available")
 
+    # Separated endpoint-owned policy & runtime state axes
+    policy_group: Mapped[str] = mapped_column(String(32), nullable=False, default="unclassified")
+    org_role: Mapped[str] = mapped_column(String(64), nullable=False, default="unknown")
+    hardware_class: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
+    presence_state: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
+    connection_state: Mapped[str] = mapped_column(String(32), nullable=False, default="disconnected")
+    power_state: Mapped[str] = mapped_column(String(32), nullable=False, default="on")
+    execution_state: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
+    protection_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    policy_version: Mapped[str] = mapped_column(String(64), nullable=False, default="legacy-lab-v1")
+    boot_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    # Hardware profile vs enforceable & offered capacity
     cpu_cores: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
     ram_gb: Mapped[int] = mapped_column(Integer, nullable=False, default=16)
+    enforceable_cpu_cores: Mapped[float] = mapped_column(Float, nullable=False, default=2.0)
+    enforceable_ram_gb: Mapped[float] = mapped_column(Float, nullable=False, default=4.0)
     gpu_profile: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    modeled_gpu_label: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    verified_gpu_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    telemetry_source: Mapped[str] = mapped_column(String(32), nullable=False, default="fixture_modeled")
+
+    # Active local compute offer
+    offer_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    offer_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    offer_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    offered_cpu_cores: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    offered_ram_gb: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Local schedule forecast & decision explanation
+    schedule_confidence_band: Mapped[str] = mapped_column(String(32), nullable=False, default="insufficient")
+    forecast_window_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    local_override_state: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_decision_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_decision_reason_he: Mapped[str | None] = mapped_column(Text, nullable=True)
+    shutdown_warning_he: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     idle_watts: Mapped[float] = mapped_column(Float, nullable=False, default=35.0)
     load_watts: Mapped[float] = mapped_column(Float, nullable=False, default=95.0)
     sleep_watts: Mapped[float] = mapped_column(Float, nullable=False, default=4.0)
+    off_watts: Mapped[float] = mapped_column(Float, nullable=False, default=2.0)
 
     efficiency_tier: Mapped[str] = mapped_column(String(64), nullable=False, default="Standard")
     estimated_docs_per_sec: Mapped[float] = mapped_column(Float, nullable=False, default=8.0)
@@ -56,6 +122,26 @@ class Node(Base):
     )
 
 
+class ComputeOffer(Base):
+    __tablename__ = "compute_offers"
+
+    offer_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    site_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    node_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    policy_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    cpu_cores: Mapped[float] = mapped_column(Float, nullable=False)
+    ram_gb: Mapped[float] = mapped_column(Float, nullable=False)
+    verified_gpu_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="active", index=True)
+    reserved_by_attempt_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    withdrawal_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
 class Job(Base):
     __tablename__ = "jobs"
 
@@ -74,6 +160,18 @@ class Job(Base):
     deadline_sec: Mapped[int] = mapped_column(Integer, nullable=False, default=90)
     power_cap_watts: Mapped[float | None] = mapped_column(Float, nullable=True)
     assigned_node_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+
+    # Two-site placement, waiting reasons & correctness accounting
+    allowed_sites_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    selected_sites_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    data_locality_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="any_eligible_site")
+    waiting_reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    waiting_reason_he: Mapped[str | None] = mapped_column(Text, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    repeated_docs_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    transfer_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    accounting_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v2")
+    scenario_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     disruptions_handled: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     preemptions_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -105,9 +203,16 @@ class Chunk(Base):
     doc_end_idx: Mapped[int] = mapped_column(Integer, nullable=False)
     doc_count: Mapped[int] = mapped_column(Integer, nullable=False)
     completed_docs_in_chunk: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    committed_doc_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
 
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
     assigned_node_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    assigned_site_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    current_attempt_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    input_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
+
     embedding_dim: Mapped[int] = mapped_column(Integer, nullable=False, default=384)
     avg_vector_norm: Mapped[float | None] = mapped_column(Float, nullable=True)
     processing_time_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -120,12 +225,76 @@ class Chunk(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class ChunkAttempt(Base):
+    __tablename__ = "chunk_attempts"
+
+    attempt_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    chunk_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("chunks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    site_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    node_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    lease_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    offer_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="dispatched", index=True)
+    docs_assigned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    docs_committed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    docs_repeated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ack_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    model_load_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    inference_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    end_to_end_stop_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cold_start: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    cancel_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    energy_wh: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ack_deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    acked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class DocumentResult(Base):
+    """Durable, idempotent per-document embedding output record (unique per job_id + doc_id)."""
+
+    __tablename__ = "document_results"
+    __table_args__ = (UniqueConstraint("job_id", "doc_id", name="uq_doc_result_job_doc"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    result_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
+    job_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    chunk_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("chunks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    doc_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    attempt_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    site_id: Mapped[str] = mapped_column(String(32), nullable=False, default="SITE-LOCAL")
+    node_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    embedding_dim: Mapped[int] = mapped_column(Integer, nullable=False, default=384)
+    vector_norm: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    vector_checksum: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    storage_path: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class AgentLog(Base):
     __tablename__ = "agent_logs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
     job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    site_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    node_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False, default="ai_orchestrator")
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False, default="system")
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sequence_no: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     observation_he: Mapped[str] = mapped_column(Text, nullable=False)
     reasoning_he: Mapped[str] = mapped_column(Text, nullable=False)
@@ -144,6 +313,9 @@ class PolicyAudit(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
     actor: Mapped[str] = mapped_column(String(64), nullable=False, default="ai_orchestrator")
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False, default="system")
+    site_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     target_node_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     verdict: Mapped[str] = mapped_column(String(32), nullable=False)  # approved | blocked
@@ -157,6 +329,7 @@ class EnergySnapshot(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
+    site_id: Mapped[str] = mapped_column(String(32), nullable=False, default="ALL", index=True)
     actual_watts: Mapped[float] = mapped_column(Float, nullable=False)
     baseline_watts: Mapped[float] = mapped_column(Float, nullable=False)
     active_nodes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -165,9 +338,62 @@ class EnergySnapshot(Base):
     user_active_nodes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     sleep_nodes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     offline_nodes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    protected_nodes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    coverage_pct: Mapped[float] = mapped_column(Float, nullable=False, default=100.0)
+    unknown_nodes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cumulative_kwh: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     cumulative_saved_kwh: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     cumulative_savings_ils: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="modeled_from_live_state")
+
+
+class EnergyInterval(Base):
+    """Persistent interval-based energy accounting with interval-locked tariffs and outage coverage."""
+
+    __tablename__ = "energy_intervals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    site_id: Mapped[str] = mapped_column(String(32), nullable=False, default="ALL", index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    ended_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    duration_sec: Mapped[float] = mapped_column(Float, nullable=False)
+    tariff_ils_per_kwh: Mapped[float] = mapped_column(Float, nullable=False)
+    managed_watts: Mapped[float] = mapped_column(Float, nullable=False)
+    baseline_watts: Mapped[float] = mapped_column(Float, nullable=False)
+    shutdown_saved_kwh: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    extra_compute_kwh: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    net_saved_kwh: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    net_electricity_ils: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    coverage_pct: Mapped[float] = mapped_column(Float, nullable=False, default=100.0)
+    unknown_nodes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="modeled_from_live_state")
+
+
+class OutboxEvent(Base):
+    """Transactional outbox on Master for reliable gateway dispatch & restart reconciliation."""
+
+    __tablename__ = "outbox_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    topic: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    site_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    node_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ScenarioSnapshot(Base):
+    __tablename__ = "scenario_snapshots"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    schema_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v2")
+    job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    site_scope: Mapped[str] = mapped_column(String(32), nullable=False, default="ALL")
+    inputs_json: Mapped[str] = mapped_column(Text, nullable=False)
+    outputs_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class BenchmarkRun(Base):
@@ -179,7 +405,7 @@ class BenchmarkRun(Base):
     deadline_sec: Mapped[int] = mapped_column(Integer, nullable=False, default=90)
     tariff_ils: Mapped[float] = mapped_column(Float, nullable=False, default=0.62)
     results_json: Mapped[str] = mapped_column(Text, nullable=False)
-    source: Mapped[str] = mapped_column(String(64), nullable=False, default="measured_and_calibrated")
+    source: Mapped[str] = mapped_column(String(64), nullable=False, default="modeled_comparison")
 
 
 class SystemPolicyState(Base):
@@ -187,11 +413,17 @@ class SystemPolicyState(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     kill_switch_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    kill_switch_latched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    kill_switch_latched_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    emergency_stop_acks_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    lab_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    policy_version: Mapped[str] = mapped_column(String(64), nullable=False, default="2026.12.v1")
     max_cpu_percent: Mapped[float] = mapped_column(Float, nullable=False, default=80.0)
     max_cluster_power_watts: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_concurrent_chunks_per_node: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     tariff_ils_per_kwh: Mapped[float] = mapped_column(Float, nullable=False, default=0.62)
     allow_real_os_sleep: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    allow_real_os_shutdown: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )

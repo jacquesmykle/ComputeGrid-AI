@@ -1,0 +1,176 @@
+# ComputeGrid AI — Reusable Clean Site VM Compose (Target VM 2: cg-site-a, Target VM 3: cg-site-b)
+# Usage on clean Ubuntu 24.04 VM:
+#   Site A (`cg-site-a`): docker compose --env-file .env.site-a -f docker-compose.site.yml --profile site-a up -d
+#   Site B (`cg-site-b`): docker compose --env-file .env.site-b -f docker-compose.site.yml --profile site-b up -d
+#
+# Network security:
+#   - Only `gateway` joins `uplink_net` (outbound HTTPS/WSS 443 to Master `https://192-168-2-210.sslip.io`).
+#   - All 5 endpoint containers join ONLY `site_local_net` (`internal: true`) and cannot bypass the Site Gateway.
+#   - Physical OS shutdown/sleep are HARD-DISABLED (`false`).
+# Sizing defaults:
+#   - Recommended VM: 8 vCPU / 16 GiB RAM (AGENT_CAPABLE_CPUS=2.0, AGENT_CAPABLE_MEM=2g, AGENT_WEAK_CPUS=1.0, AGENT_WEAK_MEM=1536m)
+#   - Constrained VM: 4 vCPU / 8 GiB RAM (set AGENT_CAPABLE_CPUS=1.0, AGENT_CAPABLE_MEM=1280m, AGENT_WEAK_CPUS=0.5, AGENT_WEAK_MEM=1024m)
+
+x-site-agent: &site-agent
+  image: "ghcr.io/${GHCR_OWNER:-jacquesmykle}/computegrid-agent:${IMAGE_TAG:-latest}"
+  build:
+    context: .
+    dockerfile: Dockerfile.agent
+  depends_on:
+    - gateway
+  networks:
+    - site_local_net
+  volumes:
+    - ./models_cache:/app/models_cache:ro
+  environment: &site-agent-env
+    SITE_ID: "${SITE_ID:?Set SITE_ID=SITE-A or SITE-B}"
+    GATEWAY_URL: "http://gateway:${GATEWAY_PORT:-8101}"
+    MODEL_CACHE_DIR: /app/models_cache
+    LAB_NODES_PATH: /app/config/two_site_inventory.json
+    ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in site env file}"
+    ALLOW_REAL_OS_SLEEP: "false"
+    ALLOW_REAL_OS_SHUTDOWN: "false"
+    OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
+    ONNX_INTRA_OP_THREADS: "${ONNX_INTRA_OP_THREADS:-2}"
+  restart: unless-stopped
+
+services:
+  gateway:
+    image: "ghcr.io/${GHCR_OWNER:-jacquesmykle}/computegrid-gateway:${IMAGE_TAG:-latest}"
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    container_name: "cg-gateway-${SITE_ID:-site}"
+    networks:
+      - uplink_net
+      - site_local_net
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8101}:${GATEWAY_PORT:-8101}"
+    volumes:
+      - ./certs:/app/certs:ro
+    environment:
+      SITE_ID: "${SITE_ID:?Set SITE_ID=SITE-A or SITE-B}"
+      SITE_DISPLAY_NAME_HE: "${SITE_DISPLAY_NAME_HE:-אתר}"
+      GATEWAY_PORT: "${GATEWAY_PORT:-8101}"
+      MASTER_URL: "${MASTER_URL:-https://192-168-2-210.sslip.io}"
+      GATEWAY_TOKEN: "${GATEWAY_TOKEN:?Set GATEWAY_TOKEN in site env file}"
+      ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in site env file}"
+      TLS_CA_CERT: "${TLS_CA_CERT:-/app/certs/master-root-ca.crt}"
+      MAX_SITE_POWER_WATTS: "${MAX_SITE_POWER_WATTS:-450}"
+      LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-true}"
+      INVENTORY_PATH: "/app/config/two_site_inventory.json"
+    restart: unless-stopped
+
+  # ---------- SITE-A Endpoints (5 containers) ----------
+  ws-01:
+    <<: *site-agent
+    profiles: ["site-a"]
+    container_name: cg-ws-01
+    cpus: "${AGENT_CAPABLE_CPUS:-2.0}"
+    mem_limit: "${AGENT_CAPABLE_MEM:-2g}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-01
+
+  ws-02:
+    <<: *site-agent
+    profiles: ["site-a"]
+    container_name: cg-ws-02
+    cpus: "${AGENT_CAPABLE_CPUS:-2.0}"
+    mem_limit: "${AGENT_CAPABLE_MEM:-2g}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-02
+
+  ws-05:
+    <<: *site-agent
+    profiles: ["site-a"]
+    container_name: cg-ws-05
+    cpus: "${AGENT_WEAK_CPUS:-1.0}"
+    mem_limit: "${AGENT_WEAK_MEM:-1536m}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-05
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-07:
+    <<: *site-agent
+    profiles: ["site-a"]
+    container_name: cg-ws-07
+    cpus: "${AGENT_WEAK_CPUS:-1.0}"
+    mem_limit: "${AGENT_WEAK_MEM:-1536m}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-07
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-09:
+    <<: *site-agent
+    profiles: ["site-a"]
+    container_name: cg-ws-09
+    cpus: "${AGENT_WEAK_CPUS:-1.0}"
+    mem_limit: "${AGENT_WEAK_MEM:-1536m}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-09
+      ONNX_INTRA_OP_THREADS: "1"
+
+  # ---------- SITE-B Endpoints (5 containers) ----------
+  ws-03:
+    <<: *site-agent
+    profiles: ["site-b"]
+    container_name: cg-ws-03
+    cpus: "${AGENT_CAPABLE_CPUS:-2.0}"
+    mem_limit: "${AGENT_CAPABLE_MEM:-2g}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-03
+
+  ws-04:
+    <<: *site-agent
+    profiles: ["site-b"]
+    container_name: cg-ws-04
+    cpus: "${AGENT_CAPABLE_CPUS:-2.0}"
+    mem_limit: "${AGENT_CAPABLE_MEM:-2g}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-04
+
+  ws-06:
+    <<: *site-agent
+    profiles: ["site-b"]
+    container_name: cg-ws-06
+    cpus: "${AGENT_WEAK_CPUS:-1.0}"
+    mem_limit: "${AGENT_WEAK_MEM:-1536m}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-06
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-08:
+    <<: *site-agent
+    profiles: ["site-b"]
+    container_name: cg-ws-08
+    cpus: "${AGENT_WEAK_CPUS:-1.0}"
+    mem_limit: "${AGENT_WEAK_MEM:-1536m}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-08
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-10:
+    <<: *site-agent
+    profiles: ["site-b"]
+    container_name: cg-ws-10
+    cpus: "${AGENT_CAPABLE_CPUS:-2.0}"
+    mem_limit: "${AGENT_CAPABLE_MEM:-2g}"
+    environment:
+      <<: *site-agent-env
+      NODE_ID: WS-10
+
+networks:
+  uplink_net:
+    driver: bridge
+  site_local_net:
+    driver: bridge
+    internal: true

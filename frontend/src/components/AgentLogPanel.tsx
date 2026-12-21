@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Info, Search } from "lucide-react";
-import type { AgentLogEntry, PolicyAuditEntry } from "../types";
+import type { AgentLogEntry, PolicyAuditEntry, SiteInfo } from "../types";
 import { formatTimeLtr } from "../types";
-import { renderMixedHebrew, summarizeAudit, summarizeDecision } from "../utils/hebrewFormat";
+import { renderMixedHebrew, siteLabelHe, summarizeAudit, summarizeDecision } from "../utils/hebrewFormat";
 import { Ltr } from "./ui/Ltr";
 
 interface AgentLogPanelProps {
   agentLogs: AgentLogEntry[];
   policyAudits: PolicyAuditEntry[];
+  sites: SiteInfo[];
+  siteScope: string;
+  onChangeSiteScope: (scope: string) => void;
   initialSelectedDecisionId?: number | null;
   onClearInitialSelection?: () => void;
   topologyDisclosureHe?: string;
@@ -18,6 +21,9 @@ type OutcomeFilter = "" | "אושר" | "תכנון מחדש" | "נחסם";
 export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
   agentLogs,
   policyAudits,
+  sites,
+  siteScope,
+  onChangeSiteScope,
   initialSelectedDecisionId,
   onClearInitialSelection,
   topologyDisclosureHe,
@@ -51,6 +57,10 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
           entry.outcome_he,
           entry.tool_name || "",
           entry.job_id || "",
+          entry.site_id || "",
+          entry.node_id || "",
+          entry.reason_code || "",
+          entry.actor || "",
         ]
           .join(" ")
           .toLowerCase()
@@ -71,6 +81,8 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
           entry.rule_name,
           entry.reason_he,
           entry.target_node_id || "",
+          entry.site_id || "",
+          entry.job_id || "",
           entry.actor,
         ]
           .join(" ")
@@ -117,18 +129,40 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
 
   return (
     <div>
-      {/* Page Heading */}
+      {/* Page Heading & Site Scope */}
       <div className="cg-title-row">
         <div>
           <h1 className="cg-h1">יומן החלטות</h1>
           <div className="cg-subtitle">
-            <span>פעילות הסוכן ובדיקות מדיניות</span>
+            <span>פעילות הסוכן וביקורת מדיניות מובנית ({siteLabelHe(siteScope)})</span>
             <i className="cg-divdot" aria-hidden="true" />
             <span>
               עודכן ב־<Ltr>{formatTimeLtr(lastTimestamp)}</Ltr>
             </span>
           </div>
         </div>
+
+        {sites.length > 1 && (
+          <div className="cg-seg" role="group" aria-label="סינון יומן לפי אתר">
+            <button
+              type="button"
+              onClick={() => onChangeSiteScope("ALL")}
+              className={siteScope === "ALL" ? "on" : ""}
+            >
+              כל האתרים
+            </button>
+            {sites.map((s) => (
+              <button
+                key={s.site_id}
+                type="button"
+                onClick={() => onChangeSiteScope(s.site_id)}
+                className={siteScope === s.site_id ? "on" : ""}
+              >
+                {siteLabelHe(s.site_id)}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Main Master-Detail Panel */}
@@ -183,7 +217,7 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="חיפוש ביומן"
+                placeholder="חיפוש עמדה, אתר או קוד סיבה"
                 aria-label="חיפוש ביומן"
               />
             </label>
@@ -198,7 +232,7 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
           </div>
         ) : (
           <div className="cg-logframe">
-            {/* Master List (Start / Right) */}
+            {/* Master List */}
             <div className="cg-loglist" role="listbox" aria-label="רשימת אירועים">
               {mode === "decisions"
                 ? decisionItems.map(({ entry, summary }) => {
@@ -219,6 +253,7 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
                           <span className="cg-status text-[13px]">
                             <i className={`cg-dot ${summary.outcomeTone}`} aria-hidden="true" />
                             {summary.outcomeLabel}
+                            {entry.site_id && ` · ${siteLabelHe(entry.site_id)}`}
                           </span>
                           <Ltr>{formatTimeLtr(entry.timestamp)}</Ltr>
                         </span>
@@ -243,6 +278,7 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
                           <span className="cg-status text-[13px]">
                             <i className={`cg-dot ${summary.outcomeTone}`} aria-hidden="true" />
                             {summary.outcomeLabel}
+                            {entry.site_id && ` · ${siteLabelHe(entry.site_id)}`}
                           </span>
                           <Ltr>{formatTimeLtr(entry.timestamp)}</Ltr>
                         </span>
@@ -251,7 +287,7 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
                   })}
             </div>
 
-            {/* Detail Reading Pane (End / Left) */}
+            {/* Detail Reading Pane */}
             <article className="cg-logdetail">
               {mode === "decisions" && selectedDecision && (
                 <>
@@ -271,13 +307,31 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
                       {selectedDecision.summary.outcomeLabel === "נחסם"
                         ? "הפעולה נחסמה על ידי המדיניות"
                         : selectedDecision.summary.outcomeLabel === "תכנון מחדש"
-                          ? "תכנון מחדש אוטונומי אושר"
+                          ? "תכנון מחדש אוטונומי"
                           : "הפעולה אושרה"}
                     </span>
+                    {selectedDecision.entry.site_id && (
+                      <>
+                        <i className="cg-divdot" aria-hidden="true" />
+                        <span>{siteLabelHe(selectedDecision.entry.site_id)}</span>
+                      </>
+                    )}
+                    {selectedDecision.entry.node_id && (
+                      <>
+                        <i className="cg-divdot" aria-hidden="true" />
+                        <Ltr>{selectedDecision.entry.node_id}</Ltr>
+                      </>
+                    )}
                     {selectedDecision.entry.job_id && (
                       <>
                         <i className="cg-divdot" aria-hidden="true" />
                         <Ltr>{selectedDecision.entry.job_id}</Ltr>
+                      </>
+                    )}
+                    {selectedDecision.entry.reason_code && (
+                      <>
+                        <i className="cg-divdot" aria-hidden="true" />
+                        <Ltr>{selectedDecision.entry.reason_code}</Ltr>
                       </>
                     )}
                   </div>
@@ -296,13 +350,18 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
                     )}
 
                   <details className="cg-details">
-                    <summary>פרטים טכניים</summary>
+                    <summary>פרטים טכניים מובנים</summary>
                     <pre className="cg-pre">
                       {JSON.stringify(
                         {
                           id: selectedDecision.entry.id,
                           event: selectedDecision.entry.event_type,
+                          site_id: selectedDecision.entry.site_id,
+                          node_id: selectedDecision.entry.node_id,
                           job_id: selectedDecision.entry.job_id,
+                          actor: selectedDecision.entry.actor,
+                          actor_role: selectedDecision.entry.actor_role,
+                          reason_code: selectedDecision.entry.reason_code,
                           tool: selectedDecision.entry.tool_name,
                           policy_verdict: selectedDecision.entry.policy_verdict,
                           plan_changed: selectedDecision.entry.plan_changed,
@@ -335,6 +394,12 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
                         ? "הבקשה אושרה במנוע המדיניות"
                         : "הבקשה נחסמה במנוע המדיניות"}
                     </span>
+                    {selectedAudit.entry.site_id && (
+                      <>
+                        <i className="cg-divdot" aria-hidden="true" />
+                        <span>{siteLabelHe(selectedAudit.entry.site_id)}</span>
+                      </>
+                    )}
                   </div>
 
                   <h3>כלל מדיניות</h3>
@@ -347,7 +412,7 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
 
                   <h3>גורם מפעיל ויעד</h3>
                   <p>
-                    גורם: <Ltr>{selectedAudit.entry.actor}</Ltr> · פעולה:{" "}
+                    גורם: <Ltr>{selectedAudit.entry.actor}</Ltr> (<Ltr>{selectedAudit.entry.actor_role}</Ltr>) · פעולה:{" "}
                     <Ltr>{selectedAudit.entry.action}</Ltr>
                     {selectedAudit.entry.target_node_id && (
                       <>
@@ -355,15 +420,24 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
                         · עמדת יעד: <Ltr>{selectedAudit.entry.target_node_id}</Ltr>
                       </>
                     )}
+                    {selectedAudit.entry.job_id && (
+                      <>
+                        {" "}
+                        · משימה: <Ltr>{selectedAudit.entry.job_id}</Ltr>
+                      </>
+                    )}
                   </p>
 
                   <details className="cg-details">
-                    <summary>פרטים טכניים</summary>
+                    <summary>פרטים טכניים מובנים</summary>
                     <pre className="cg-pre">
                       {JSON.stringify(
                         {
                           id: selectedAudit.entry.id,
                           actor: selectedAudit.entry.actor,
+                          actor_role: selectedAudit.entry.actor_role,
+                          site_id: selectedAudit.entry.site_id,
+                          job_id: selectedAudit.entry.job_id,
                           action: selectedAudit.entry.action,
                           target_node_id: selectedAudit.entry.target_node_id,
                           verdict: selectedAudit.entry.verdict,
@@ -388,7 +462,7 @@ export const AgentLogPanel: React.FC<AgentLogPanelProps> = ({
         <Info className="h-[15px] w-[15px] shrink-0" aria-hidden="true" />
         <span>
           {topologyDisclosureHe ||
-            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני העמדות, ההספק והמעבר למצב שינה מבוססים על סימולציה."}
+            "סביבת הדגמה מקומית. כל פעולות המדיניות, האימות והעצירות נרשמות ביומן הביקורת."}
         </span>
       </footer>
     </div>

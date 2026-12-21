@@ -891,7 +891,8 @@
   border: 1px solid var(--control);
   border-radius: 8px;
   padding: 0 12px;
-  min-width: 210px;
+  min-width: 0;
+  max-width: 100%;
   height: 37px;
   background: var(--paper);
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
@@ -905,7 +906,8 @@
 .cg-search input {
   border: 0;
   background: transparent;
-  width: 190px;
+  width: min(190px, 100%);
+  min-width: 140px;
   color: var(--ink);
   font-size: 14px;
   outline: none;
@@ -918,6 +920,8 @@
 .cg-seg {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  max-width: 100%;
   border-radius: 8px;
   padding: 3px;
   gap: 3px;
@@ -1229,7 +1233,16 @@
 
 @media (max-width: 1390px) {
   .cg-wrap {
-    width: calc(100% - 80px);
+    width: calc(100% - 64px);
+  }
+  .cg-nav {
+    gap: clamp(18px, 2.2vw, 34px);
+  }
+  .cg-navlinks {
+    gap: clamp(12px, 1.5vw, 24px);
+  }
+  .cg-act {
+    gap: 10px;
   }
   .cg-title-row {
     margin-block: 27px 22px;
@@ -1251,13 +1264,18 @@
     width: calc(100% - 50px);
   }
   .cg-nav {
-    gap: 32px;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-top: 10px;
   }
   .cg-navlinks {
-    gap: 16px;
+    order: 4;
+    width: 100%;
+    gap: 24px;
+    height: 49px;
   }
   .cg-act {
-    gap: 12px;
+    gap: 10px;
   }
   .cg-split {
     grid-template-columns: minmax(0, 1.85fr) minmax(320px, 1fr);

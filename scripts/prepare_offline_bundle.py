@@ -1,10 +1,10 @@
-"""Offline & Air-Gapped Bundle Preparation Script for ComputeGrid AI.
+"""Offline & Air-Gapped Bundle Preparation and Verification Script for ComputeGrid AI.
 
-1. Pre-downloads the local ONNX embedding model (`intfloat/multilingual-e5-small`) into `models_cache/`.
-2. Verifies real 384-dim Hebrew inference locally.
-3. Generates 500 realistic synthetic Hebrew enterprise documents (`data/synthetic_docs.json`).
-4. Builds the Hebrew (RTL) React dashboard into `backend/static/` (self-hosted Heebo font).
-5. Audits `backend/static/` to ensure ZERO external CDN/font/script requests.
+Clearly separates:
+  1. Connected preparation (default): pre-downloads `intfloat/multilingual-e5-small` into `models_cache/`,
+     generates 500 synthetic Hebrew docs, builds the React RTL dashboard, and audits `backend/static/` for zero CDNs.
+  2. Strict offline cold-start verification (`--verify-offline-only`): refuses all network/HuggingFace downloads
+     (`OFFLINE_STRICT=true`, `HF_HUB_OFFLINE=1`) and verifies cached ONNX 384-dim inference + dataset + static assets.
 """
 
 from __future__ import annotations
@@ -30,12 +30,21 @@ FORBIDDEN_CDN_PATTERNS = [
 ]
 
 
-def step_cache_onnx_model(cache_dir: Path) -> None:
-    print(f"[1/4] Pre-caching ONNX model intfloat/multilingual-e5-small -> {cache_dir}")
+def step_cache_onnx_model(cache_dir: Path, offline_strict: bool = False) -> None:
+    mode_label = "strict offline verification" if offline_strict else "pre-caching"
+    print(f"[1/4] ONNX model ({mode_label}) intfloat/multilingual-e5-small -> {cache_dir}")
     cache_dir.mkdir(parents=True, exist_ok=True)
+    if offline_strict:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
     from endpoint_agent.worker import LocalEmbeddingWorker
 
-    worker = LocalEmbeddingWorker(cache_dir=cache_dir, threads=2, preload=True)
+    worker = LocalEmbeddingWorker(
+        cache_dir=cache_dir,
+        threads=2,
+        preload=True,
+        offline_strict=offline_strict,
+    )
     res = worker.embed_chunk(
         [
             {
@@ -45,11 +54,11 @@ def step_cache_onnx_model(cache_dir: Path) -> None:
             }
         ]
     )
-    if not (res.completed and res.embedding_dim == 384 and res.avg_vector_norm > 0.5):
+    if not (res.completed and res.embedding_dim == 384 and res.avg_vector_norm > 0.5 and len(res.doc_outputs) == 1):
         raise RuntimeError(f"Unexpected ONNX verification result: {res}")
     print(
         f"      OK: verified real {res.embedding_dim}-dim vector "
-        f"(norm={res.avg_vector_norm:.4f}, time={res.processing_time_ms:.0f}ms)"
+        f"(norm={res.avg_vector_norm:.4f}, load={res.model_load_ms:.0f}ms, infer={res.inference_ms:.0f}ms)"
     )
 
 
@@ -100,7 +109,7 @@ def step_audit_airgap() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prepare ComputeGrid AI offline bundle.")
+    parser = argparse.ArgumentParser(description="Prepare or verify ComputeGrid AI offline bundle.")
     parser.add_argument("--doc-count", type=int, default=500, help="Synthetic Hebrew doc count.")
     parser.add_argument(
         "--model-cache",
@@ -109,9 +118,24 @@ def main() -> None:
         help="Local ONNX model cache directory.",
     )
     parser.add_argument("--skip-frontend-build", action="store_true")
+    parser.add_argument(
+        "--verify-offline-only",
+        action="store_true",
+        help="Verify pre-cached ONNX weights, dataset, and static assets strictly offline (no downloads).",
+    )
     args = parser.parse_args()
 
-    step_cache_onnx_model(args.model_cache)
+    if args.verify_offline_only:
+        step_cache_onnx_model(args.model_cache, offline_strict=True)
+        if not (PROJECT_ROOT / "data" / "synthetic_docs.json").exists():
+            raise FileNotFoundError("data/synthetic_docs.json missing in offline bundle")
+        if not (PROJECT_ROOT / "backend" / "static" / "index.html").exists():
+            raise FileNotFoundError("backend/static/index.html missing in offline bundle")
+        step_audit_airgap()
+        print("\nStrict offline cold-start verification PASSED!")
+        return
+
+    step_cache_onnx_model(args.model_cache, offline_strict=False)
     step_generate_dataset(args.doc_count)
     step_build_frontend(skip_build=args.skip_frontend_build)
     step_audit_airgap()

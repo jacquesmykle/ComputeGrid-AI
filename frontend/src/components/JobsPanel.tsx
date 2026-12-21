@@ -20,13 +20,14 @@ import {
 } from "lucide-react";
 import type { BenchmarkResponse, JobInfo } from "../types";
 import { formatTimeLtr } from "../types";
-import { renderMixedHebrew } from "../utils/hebrewFormat";
+import { renderMixedHebrew, siteLabelHe } from "../utils/hebrewFormat";
 import { Button } from "./ui/Button";
 import { Ltr } from "./ui/Ltr";
 
 interface JobsPanelProps {
   jobs: JobInfo[];
   benchmark: BenchmarkResponse | null;
+  canOperate: boolean;
   onUpdatePriority: (jobId: string, priority: JobInfo["priority"]) => Promise<any>;
   onRunBenchmark: (docCount?: number, deadlineSec?: number) => Promise<any>;
   onOpenReport: (jobId?: string) => Promise<any>;
@@ -119,6 +120,7 @@ function BenchmarkTooltip({ active, payload }: any) {
 export const JobsPanel: React.FC<JobsPanelProps> = ({
   jobs,
   benchmark,
+  canOperate,
   onUpdatePriority,
   onRunBenchmark,
   onOpenReport,
@@ -174,16 +176,18 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
           </div>
         </div>
 
-        <Button
-          variant="primary"
-          icon={<Plus className="h-[18px] w-[18px]" />}
-          onClick={onOpenNewJob}
-        >
-          משימה חדשה
-        </Button>
+        {canOperate && (
+          <Button
+            variant="primary"
+            icon={<Plus className="h-[18px] w-[18px]" />}
+            onClick={onOpenNewJob}
+          >
+            משימה חדשה
+          </Button>
+        )}
       </div>
 
-      {/* Live Running / Queued Work (Shown ONLY when active) */}
+      {/* Live Running / Queued Work */}
       {activeJobs.length > 0 && (
         <section className="cg-panel mb-[var(--g)]" aria-label="משימות פעילות">
           <div className="cg-panel-head">
@@ -211,22 +215,24 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-4 text-[14px] text-[var(--muted)]">
-                    <label className="flex items-center gap-2 text-[13px]">
-                      <span>עדיפות</span>
-                      <select
-                        value={job.priority}
-                        onChange={(e) =>
-                          onUpdatePriority(job.id, e.target.value as JobInfo["priority"])
-                        }
-                        className="cg-input py-1 text-[13px]"
-                      >
-                        {PRIORITY_OPTIONS.map((o) => (
-                          <option key={o.value} value={o.value}>
-                            {o.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    {canOperate && (
+                      <label className="flex items-center gap-2 text-[13px]">
+                        <span>עדיפות</span>
+                        <select
+                          value={job.priority}
+                          onChange={(e) =>
+                            onUpdatePriority(job.id, e.target.value as JobInfo["priority"])
+                          }
+                          className="cg-input py-1 text-[13px]"
+                        >
+                          {PRIORITY_OPTIONS.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
                     <Ltr className="font-medium text-[var(--ink)]">
                       {job.completed_docs} / {job.total_docs}
                     </Ltr>
@@ -238,6 +244,12 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
                     )}
                   </div>
                 </div>
+
+                {job.waiting_reason_he && (
+                  <div className="mt-2 rounded-[6px] bg-[var(--wash)] px-3 py-1.5 text-[13px] text-[var(--warn)]">
+                    {renderMixedHebrew(job.waiting_reason_he)}
+                  </div>
+                )}
 
                 <div
                   className="mt-3 h-[6px] w-full overflow-hidden rounded-full bg-[var(--track)]"
@@ -254,11 +266,13 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
 
                 <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-[var(--muted)]">
                   <span>
-                    עמדות: <Ltr>{job.assigned_node_ids.join(", ") || "ממתין להקצאה"}</Ltr>
+                    אתרים מותרים:{" "}
+                    {job.allowed_sites.length > 0 ? job.allowed_sites.map(siteLabelHe).join(", ") : "כל האתרים"} · עמדות:{" "}
+                    <Ltr>{job.assigned_node_ids.join(", ") || "ממתין להצעה"}</Ltr>
                   </span>
                   <span>
-                    מקטעים: <Ltr>{job.completed_chunks}/{job.total_chunks}</Ltr> · שיבושים שטופלו:{" "}
-                    <Ltr>{job.disruptions_handled}</Ltr>
+                    מקטעים: <Ltr>{job.completed_chunks}/{job.total_chunks}</Ltr> · חזרות:{" "}
+                    <Ltr>{job.retry_count}</Ltr> · העברות אתר: <Ltr>{job.transfer_count}</Ltr>
                   </span>
                 </div>
               </div>
@@ -272,7 +286,7 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
         <div className="cg-panel-head">
           <h2 className="cg-h2">היסטוריית משימות</h2>
           <span className="text-[13px] text-[var(--muted)]">
-            עיבוד מקומי · <Ltr>ONNX</Ltr>
+            עיבוד מקומי · <Ltr>ONNX</Ltr> (שמירת וקטורים מאומתת למסמך)
           </span>
         </div>
 
@@ -287,7 +301,8 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
                 <tr>
                   <th>משימה</th>
                   <th>מצב</th>
-                  <th className="cg-hide-small">מסמכים</th>
+                  <th className="cg-hide-small">מסמכים (ייחודיים)</th>
+                  <th className="cg-hide-med">אתרים</th>
                   <th className="cg-hide-med">קצב עיבוד</th>
                   <th>אנרגיה</th>
                   <th className="end">סיום</th>
@@ -323,6 +338,18 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
                       <Ltr>
                         {job.completed_docs} / {job.total_docs}
                       </Ltr>
+                      {job.repeated_docs_count > 0 && (
+                        <small className="ms-1 text-[12px] text-[var(--soft)]">
+                          (+<Ltr>{job.repeated_docs_count}</Ltr> חוזרים)
+                        </small>
+                      )}
+                    </td>
+                    <td className="cg-hide-med">
+                      {job.selected_sites.length > 0
+                        ? job.selected_sites.map(siteLabelHe).join(", ")
+                        : job.allowed_sites.length > 0
+                          ? job.allowed_sites.map(siteLabelHe).join(", ")
+                          : "—"}
                     </td>
                     <td className="cg-hide-med">
                       <Ltr>{job.throughput_docs_per_sec.toFixed(1)} docs/s</Ltr>
@@ -354,42 +381,46 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
         )}
       </section>
 
-      {/* 3-Mode Benchmark Section */}
+      {/* Honest 3-Mode Benchmark Section */}
       {!benchmark ? (
         <section className="cg-panel cg-gap-top flex flex-wrap items-center justify-between gap-4 p-[var(--pad)]">
           <div>
-            <h2 className="cg-h2">השוואת מצבי הפעלה</h2>
+            <h2 className="cg-h2">השוואת מצבי הפעלה (מודל השוואתי)</h2>
             <p className="mt-[5px] text-[14px] text-[var(--muted)]">
-              טרם נערכה השוואה בין ניהול הסוכן, אוטומציה קבועה והפעלה ללא ניהול.
+              השוואה תחת כללי בטיחות זהים בין הפעלה ללא ניהול, חוקים קבועים וסוכן AI — כולל מדדי זמן עצירה מדודים.
             </p>
           </div>
-          <Button
-            variant="secondary"
-            loading={runningBench}
-            icon={<ChartNoAxesColumn className="h-[18px] w-[18px]" />}
-            onClick={handleBenchmark}
-          >
-            השוואת מצבים
-          </Button>
+          {canOperate && (
+            <Button
+              variant="secondary"
+              loading={runningBench}
+              icon={<ChartNoAxesColumn className="h-[18px] w-[18px]" />}
+              onClick={handleBenchmark}
+            >
+              השוואת מצבים
+            </Button>
+          )}
         </section>
       ) : (
         <section className="cg-panel cg-gap-top">
           <div className="cg-panel-head flex-wrap">
             <div>
-              <h2 className="cg-h2">השוואת מצבי הפעלה</h2>
+              <h2 className="cg-h2">השוואת מצבי הפעלה (מודל השוואתי)</h2>
               <p className="mt-1 text-[14px] text-[var(--muted)]">
                 {renderMixedHebrew(benchmark.summary_he)}
               </p>
             </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={runningBench}
-              icon={<ChartNoAxesColumn className="h-4 w-4" />}
-              onClick={handleBenchmark}
-            >
-              הרצה מחדש
-            </Button>
+            {canOperate && (
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={runningBench}
+                icon={<ChartNoAxesColumn className="h-4 w-4" />}
+                onClick={handleBenchmark}
+              >
+                הרצה מחדש
+              </Button>
+            )}
           </div>
 
           <div className="cg-table-frame">
@@ -402,7 +433,7 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
                   <th>ניצולת</th>
                   <th>תגובה למשתמש</th>
                   <th>אנרגיה</th>
-                  <th>חיסכון</th>
+                  <th>הפרש מול בסיס</th>
                   <th>עלות</th>
                   <th className="end">התערבות ידנית</th>
                 </tr>
@@ -428,12 +459,24 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
                         <Ltr>{m.resource_utilization_pct.toFixed(0)}%</Ltr>
                       </td>
                       <td>
-                        <Ltr>{Math.round(m.user_return_response_ms)} ms</Ltr>
+                        {m.user_return_response_ms != null ? (
+                          <Ltr>{Math.round(m.user_return_response_ms)} ms</Ltr>
+                        ) : (
+                          <span className="text-[var(--soft)]">לא נמדד</span>
+                        )}
                       </td>
                       <td>
                         <Ltr>{m.energy_per_job_wh.toFixed(2)} Wh</Ltr>
                       </td>
-                      <td className={m.net_energy_savings_pct > 0 ? "font-semibold text-[var(--good)]" : ""}>
+                      <td
+                        className={
+                          m.net_energy_savings_pct > 0
+                            ? "font-semibold text-[var(--good)]"
+                            : m.net_energy_savings_pct < 0
+                              ? "text-[var(--warn)]"
+                              : ""
+                        }
+                      >
                         <Ltr>{m.net_energy_savings_pct.toFixed(1)}%</Ltr>
                       </td>
                       <td>
@@ -449,7 +492,38 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
             </table>
           </div>
 
-          {/* Clean Comparison Bar Chart (LTR chronological/categorical order) */}
+          {benchmark.measured_worker_stop_latency && (
+            <div className="flex flex-wrap items-center gap-4 border-t border-[var(--rule)] bg-[var(--wash)] px-[var(--pad)] py-3 text-[13px] text-[var(--muted)]">
+              <span>
+                עצירה מקומית בעמדה (מדוד):{" "}
+                {benchmark.measured_worker_stop_latency.sample_count > 0 ? (
+                  <Ltr className="font-medium text-[var(--ink)]">
+                    p50={benchmark.measured_worker_stop_latency.p50_ms}ms · p95=
+                    {benchmark.measured_worker_stop_latency.p95_ms}ms (n=
+                    {benchmark.measured_worker_stop_latency.sample_count})
+                  </Ltr>
+                ) : (
+                  <span>לא נמדד (n=0)</span>
+                )}
+              </span>
+              {benchmark.measured_end_to_end_stop_latency && (
+                <span>
+                  עצירה מקצה לקצה:{" "}
+                  {benchmark.measured_end_to_end_stop_latency.sample_count > 0 ? (
+                    <Ltr className="font-medium text-[var(--ink)]">
+                      p50={benchmark.measured_end_to_end_stop_latency.p50_ms}ms · p95=
+                      {benchmark.measured_end_to_end_stop_latency.p95_ms}ms (n=
+                      {benchmark.measured_end_to_end_stop_latency.sample_count})
+                    </Ltr>
+                  ) : (
+                    <span>לא נמדד (n=0)</span>
+                  )}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Clean Comparison Bar Chart */}
           <div className="border-t border-[var(--rule)] px-[var(--pad)] py-6">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
               <span className="text-[14px] font-medium text-[var(--ink)]">
@@ -499,7 +573,7 @@ export const JobsPanel: React.FC<JobsPanelProps> = ({
         <Info className="h-[15px] w-[15px] shrink-0" aria-hidden="true" />
         <span>
           {topologyDisclosureHe ||
-            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני העמדות, ההספק והמעבר למצב שינה מבוססים על סימולציה."}
+            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל באמצעות ONNX. תוצאות השוואת המצבים מבוססות על מודל שקוף."}
         </span>
       </footer>
     </div>

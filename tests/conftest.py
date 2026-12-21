@@ -1,13 +1,15 @@
-"""Shared pytest fixtures providing isolated SQLite WAL databases per test."""
+"""Shared pytest fixtures providing isolated SQLite WAL databases and deterministic test settings."""
 
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
+import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from backend.app.config import settings
 from backend.app.database import create_engine_for_url, init_db
 from backend.app.engines.compute_engine import compute_engine
 from backend.app.engines.energy_engine import energy_engine
@@ -16,8 +18,17 @@ from backend.app.ws_hub import ws_hub
 
 
 @pytest_asyncio.fixture
-async def db_session_factory(tmp_path: Path) -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
+async def db_session_factory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncGenerator[async_sessionmaker[AsyncSession], None]:
     db_file = tmp_path / "test_computegrid.db"
+    embed_dir = tmp_path / "embeddings_output"
+    monkeypatch.setattr(settings, "embeddings_output_dir", str(embed_dir))
+    monkeypatch.setattr(settings, "deployment_topology", "local_native")
+    monkeypatch.setattr(settings, "allow_real_os_sleep", False)
+    monkeypatch.setattr(settings, "allow_real_os_shutdown", False)
+
     eng = create_engine_for_url(f"sqlite+aiosqlite:///{db_file.as_posix()}")
     await init_db(eng)
     factory = async_sessionmaker(eng, expire_on_commit=False, class_=AsyncSession)

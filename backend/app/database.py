@@ -1,4 +1,4 @@
-"""Async SQLAlchemy + SQLite WAL database layer."""
+"""Async SQLAlchemy database layer supporting PostgreSQL (asyncpg) and SQLite WAL (aiosqlite)."""
 
 from __future__ import annotations
 
@@ -18,14 +18,19 @@ class Base(DeclarativeBase):
 
 def create_engine_for_url(database_url: str) -> AsyncEngine:
     connect_args: dict[str, Any] = {}
+    engine_kwargs: dict[str, Any] = {"echo": False, "future": True}
+
     if database_url.startswith("sqlite"):
         connect_args["timeout"] = 15.0
+    elif database_url.startswith("postgresql"):
+        engine_kwargs["pool_pre_ping"] = True
+        engine_kwargs["pool_size"] = 10
+        engine_kwargs["max_overflow"] = 15
 
     eng = create_async_engine(
         database_url,
-        echo=False,
-        future=True,
         connect_args=connect_args,
+        **engine_kwargs,
     )
 
     if database_url.startswith("sqlite"):
@@ -53,13 +58,12 @@ async_session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
 
 
 async def init_db(target_engine: AsyncEngine | None = None) -> None:
-    """Create all database tables if they do not exist."""
+    """Create missing tables and run versioned schema migrations safely before startup."""
     eng = target_engine or engine
-    # Ensure ORM models are imported and registered on Base.metadata
     from backend.app import models  # noqa: F401
+    from backend.app.migrations.runner import run_migrations
 
-    async with eng.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    await run_migrations(eng)
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:

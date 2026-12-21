@@ -1,4 +1,4 @@
-"""End-to-end FastAPI router integration tests covering all Dashboard & Demo Control Bar endpoints."""
+"""End-to-end FastAPI router integration tests with AUTH_MODE=enforced, RBAC, latched Emergency Stop & CORS."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from backend.app import database
 from backend.app.agent_orchestrator.llm_client import OllamaClient
 from backend.app.agent_orchestrator.orchestrator import orchestrator
+from backend.app.config import settings
 from backend.app.engines.compute_engine import compute_engine
 from backend.app.engines.energy_engine import energy_engine
 from backend.app.engines.policy_engine import policy_engine
@@ -22,8 +23,19 @@ from backend.app.ws_hub import ws_hub
 
 
 @pytest_asyncio.fixture
-async def api_client(tmp_path: Path) -> AsyncGenerator[httpx.AsyncClient, None]:
+async def api_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncGenerator[httpx.AsyncClient, None]:
     db_file = tmp_path / "api_integration.db"
+    monkeypatch.setattr(settings, "auth_mode", "enforced")
+    monkeypatch.setattr(settings, "viewer_password", "test-viewer-pw")
+    monkeypatch.setattr(settings, "operator_password", "test-operator-pw")
+    monkeypatch.setattr(settings, "admin_password", "test-admin-pw")
+    monkeypatch.setattr(settings, "lab_injectors_enabled", True)
+    monkeypatch.setattr(settings, "deployment_topology", "local_native")
+    monkeypatch.setattr(settings, "embeddings_output_dir", str(tmp_path / "embeddings"))
+
     eng = database.create_engine_for_url(f"sqlite+aiosqlite:///{db_file.as_posix()}")
     await database.init_db(eng)
     factory = async_sessionmaker(eng, expire_on_commit=False, class_=AsyncSession)
@@ -57,22 +69,31 @@ async def api_client(tmp_path: Path) -> AsyncGenerator[httpx.AsyncClient, None]:
     await eng.dispose()
 
 
+async def _login_headers(client: httpx.AsyncClient, username: str, password: str) -> dict[str, str]:
+    resp = await client.post("/api/auth/login", json={"username": username, "password": password})
+    assert resp.status_code == 200
+    token = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
 @pytest.mark.asyncio
-async def test_health_state_and_rtl_spa_root(api_client: httpx.AsyncClient) -> None:
+async def test_health_auth_enforced_state_and_rtl_spa_root(api_client: httpx.AsyncClient) -> None:
     health = await api_client.get("/api/health")
     assert health.status_code == 200
     hdata = health.json()
     assert hdata["status"] == "ok"
-    assert "planner" in hdata
+    assert hdata["auth_mode"] == "enforced"
 
-    state = await api_client.get("/api/state")
+    # Unauthenticated /api/state MUST return 401 when AUTH_MODE=enforced
+    unauth = await api_client.get("/api/state")
+    assert unauth.status_code == 401
+
+    headers = await _login_headers(api_client, "admin", "test-admin-pw")
+    state = await api_client.get("/api/state", headers=headers)
     assert state.status_code == 200
     sdata = state.json()
-    nodes = sdata["nodes"]
-    assert len(nodes) == 10
-    assert sum(1 for n in nodes if n["status"] == "available") == 6
-    assert sum(1 for n in nodes if n["status"] == "user_active") == 3
-    assert sum(1 for n in nodes if n["status"] == "sleep") == 1
+    assert len(sdata["nodes"]) == 10
+    assert len(sdata["sites"]) >= 1
 
     root = await api_client.get("/")
     assert root.status_code == 200
@@ -80,13 +101,16 @@ async def test_health_state_and_rtl_spa_root(api_client: httpx.AsyncClient) -> N
 
 
 @pytest.mark.asyncio
-async def test_demo_bar_actions_ws07_block_power_cap_kill_switch_and_reset(
+async def test_demo_bar_actions_ws07_block_power_cap_latched_kill_switch_and_reauth_release(
     api_client: httpx.AsyncClient,
 ) -> None:
-    # 1. Critical node WS-07 sleep MUST be blocked via API
+    admin_hdrs = await _login_headers(api_client, "admin", "test-admin-pw")
+
+    # 1. Critical node WS-07 sleep MUST be blocked
     block_resp = await api_client.post(
         "/api/nodes/WS-07/power",
         json={"target_state": "sleep", "reason": "בדיקת חסימת מדיניות"},
+        headers=admin_hdrs,
     )
     assert block_resp.status_code == 200
     bdata = block_resp.json()
@@ -94,37 +118,45 @@ async def test_demo_bar_actions_ws07_block_power_cap_kill_switch_and_reset(
     assert bdata["verdict"] == "blocked"
     assert bdata["rule_name"] == "CRITICAL_NODE_PROTECTED"
 
-    # 2. Submit Hebrew Goal -> starts job on efficient nodes & sleeps WS-06
+    # 2. Submit Hebrew Goal -> starts job on compute_only capable nodes
     goal_resp = await api_client.post(
         "/api/agent/goal",
-        json={"goal_text_he": "עבד 150 מסמכים תוך 90 שניות וחסוך בחשמל"},
+        json={"goal_text_he": "עבד 120 מסמכים תוך 60 שניות וחסוך בחשמל"},
+        headers=admin_hdrs,
     )
     assert goal_resp.status_code == 200
     gdata = goal_resp.json()
     assert gdata["ok"] is True
+    assert gdata["job"]["total_docs"] == 120
+    assert gdata["job"]["deadline_sec"] == 60
     job_id = gdata["job"]["id"]
 
     # 3. Inject USER_RETURNED on WS-03 and NODE_OFFLINE on WS-04
-    ur_resp = await api_client.post("/api/nodes/WS-03/simulate/user-return")
+    ur_resp = await api_client.post("/api/nodes/WS-03/simulate/user-return", headers=admin_hdrs)
     assert ur_resp.status_code == 200
     assert ur_resp.json()["preemption_latency_ms"] < 1000.0
 
-    off_resp = await api_client.post("/api/nodes/WS-04/simulate/offline")
+    off_resp = await api_client.post("/api/nodes/WS-04/simulate/offline", headers=admin_hdrs)
     assert off_resp.status_code == 200
     assert off_resp.json()["status"] == "offline"
-    await asyncio.sleep(0.25)
+    await asyncio.sleep(0.15)
 
-    # 4. Trigger sudden 320W Power Cap via Policy Settings
+    # 4. Trigger 320W Power Cap
     cap_resp = await api_client.put(
         "/api/policy/settings",
         json={"max_cluster_power_watts": 320.0},
+        headers=admin_hdrs,
     )
     assert cap_resp.status_code == 200
     assert cap_resp.json()["max_cluster_power_watts"] == 320.0
-    await asyncio.sleep(0.25)
+    await asyncio.sleep(0.15)
 
-    # 5. Toggle Global Kill Switch ON -> cancels running job & blocks new goals
-    ks_on = await api_client.post("/api/policy/kill-switch", json={"active": True, "reason": "בדיקה"})
+    # 5. Latch Emergency Stop ON -> cancels running job & blocks new goals
+    ks_on = await api_client.post(
+        "/api/policy/kill-switch",
+        json={"active": True, "reason": "בדיקה"},
+        headers=admin_hdrs,
+    )
     assert ks_on.status_code == 200
     assert ks_on.json()["kill_switch_active"] is True
     assert ks_on.json()["cancelled_jobs"] >= 1
@@ -132,35 +164,56 @@ async def test_demo_bar_actions_ws07_block_power_cap_kill_switch_and_reset(
     blocked_goal = await api_client.post(
         "/api/agent/goal",
         json={"goal_text_he": "עבד 100 מסמכים"},
+        headers=admin_hdrs,
     )
     assert blocked_goal.status_code == 200
     assert blocked_goal.json()["ok"] is False
-    assert blocked_goal.json()["blocked"] is True
 
-    # 6. 3-Mode Benchmark, Enterprise Scale Simulator, and Report endpoints
-    bench = await api_client.post("/api/jobs/benchmark", json={"doc_count": 500, "deadline_sec": 90})
+    # 6. Reset Lab MUST REFUSE (HTTP 409 Conflict) to clear a latched Emergency Stop!
+    reset_blocked = await api_client.post("/api/nodes/reset-lab", headers=admin_hdrs)
+    assert reset_blocked.status_code == 409
+
+    # 7. Releasing Emergency Stop WITHOUT fresh admin credentials MUST return 403!
+    ks_no_reauth = await api_client.post(
+        "/api/policy/kill-switch",
+        json={"active": False, "reason": "ניסיון ללא אימות מחדש"},
+        headers=admin_hdrs,
+    )
+    assert ks_no_reauth.status_code == 403
+
+    # 8. Releasing WITH fresh admin credentials succeeds, then reset-lab works cleanly
+    ks_off = await api_client.post(
+        "/api/policy/kill-switch",
+        json={
+            "active": False,
+            "reason": "שחרור מאומת",
+            "admin_username": "admin",
+            "admin_password": "test-admin-pw",
+        },
+        headers=admin_hdrs,
+    )
+    assert ks_off.status_code == 200
+    assert ks_off.json()["kill_switch_active"] is False
+
+    reset_ok = await api_client.post("/api/nodes/reset-lab", headers=admin_hdrs)
+    assert reset_ok.status_code == 200
+    assert reset_ok.json()["ok"] is True
+
+    # 9. Benchmark, v2 Simulator & Read-only Report
+    bench = await api_client.post(
+        "/api/jobs/benchmark", json={"doc_count": 500, "deadline_sec": 90}, headers=admin_hdrs
+    )
     assert bench.status_code == 200
     assert len(bench.json()["modes"]) == 3
 
-    sim = await api_client.post("/api/energy/simulate", json={})
+    sim = await api_client.post("/api/energy/simulate", json={}, headers=admin_hdrs)
     assert sim.status_code == 200
-    assert sim.json()["monthly_core_hours_millions"] == 14.4
+    assert sim.json()["schema_version"] == "v2"
+    assert sim.json()["monthly"]["net_electricity_ils"] == 99.2
 
-    rep = await api_client.get(f"/api/agent/report?job_id={job_id}")
+    rep = await api_client.get(f"/api/agent/report?job_id={job_id}", headers=admin_hdrs)
     assert rep.status_code == 200
     assert rep.json()["job_id"] == job_id
-
-    # 7. Reset Lab to Baseline -> restores 6/3/1 cleanly & releases Kill Switch
-    reset_resp = await api_client.post("/api/nodes/reset-lab")
-    assert reset_resp.status_code == 200
-    nodes_after = reset_resp.json()["nodes"]
-    assert sum(1 for n in nodes_after if n["status"] == "available") == 6
-    assert sum(1 for n in nodes_after if n["status"] == "user_active") == 3
-    assert sum(1 for n in nodes_after if n["status"] == "sleep") == 1
-
-    pol_after = await api_client.get("/api/policy/settings")
-    assert pol_after.json()["kill_switch_active"] is False
-    assert pol_after.json()["max_cluster_power_watts"] is None
 
 
 @pytest.mark.asyncio

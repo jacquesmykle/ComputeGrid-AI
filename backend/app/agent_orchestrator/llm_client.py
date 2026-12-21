@@ -1,4 +1,11 @@
-"""Local Ollama (/api/chat) tool-calling client with fast availability probing & resilient fallback."""
+"""Local Ollama (/api/chat) tool-calling client constrained strictly to permitted planning tools.
+
+Control-boundary invariants (Section 4.8):
+- ZERO hardcoded workstation IDs in system prompt.
+- ZERO remote power commands or sleep/wake instructions — endpoint agents own local power & presence.
+- Ollama only interprets Hebrew goals, proposes permitted compute plans validated by the deterministic
+  scheduler, and explains outcomes in Hebrew.
+"""
 
 from __future__ import annotations
 
@@ -16,15 +23,14 @@ from backend.app.config import settings
 
 logger = logging.getLogger("computegrid.llm")
 
-SYSTEM_PROMPT_HE = """אתה סוכן ה-AI האוטונומי של מערכת ComputeGrid AI לניהול מחשוב ואנרגיה ארגוניים.
-תפקידך לפעול כשכבת ניהול אסטרטגית מעל מנועי הבקרה הדטרמיניסטיים:
-1. נתח תמיד את מצב האשכול (get_cluster_state) ואת יעילות האנרגיה של העמדות (docs/Wh).
-2. השווה חלופות באמצעות estimate_plan ובחר תת-קבוצה יעילה של עמדות שעומדת בזמן היעד וממזערת צריכת חשמל.
-3. העדף עמדות יעילות (WS-02, WS-03, WS-01, WS-04, WS-10) על פני עמדות מיושנות ובזבזניות (כגון WS-06), והעבר עמדות מיותרות למצב שינה [סימולציה].
-4. לעולם אל תיגע בעמדות קריטיות (is_critical=true כגון WS-07) או בעמדות שבשימוש משתמש (user_active).
-5. בעת חזרת משתמש, נפילת עמדה או מגבלת הספק פתאומית — בצע תכנון מחדש אוטונומי (הער את WS-10 במידת הצורך או הפחת עמדות בזבזניות).
-6. עם סיום משימה, העבר עמדות לא פעילות ולא קריטיות למצב שינה [סימולציה] והפק דוח התייעלות מסכם (generate_efficiency_report).
-7. השב ותעד את שיקוליך בעברית תקינה ומקצועית בלבד (ללא מילים בסינית או שפות זרות אחרות מלבד מזהי עמדות כמו WS-01 ומונחים טכניים כגון docs/Wh או SLA)."""
+SYSTEM_PROMPT_HE = """אתה עוזר התכנון האסטרטגי של מערכת ComputeGrid AI לניהול מחשוב מבוזר מבוסס הצעות.
+גבולות השליטה שלך מחייבים:
+1. תפקידך לפרש מטרות עבודה בעברית (כמות מסמכים, יעד זמן, הגבלת אתרים ועדיפות), לבדוק את מצב האשכול (get_cluster_state), להשוות תכניות (estimate_plan) ולהציע שיגור או הקצאה מחדש של משימות עיבוד בלבד.
+2. בחר עמדות אך ורק מתוך העמדות שפרסמו הצעת עיבוד תקפה בקבוצת compute_only ובהתאם לדירוג היעילות והאתרים המותרים. לעולם אל תבחר שמות עמדות קבועים מראש.
+3. לעולם אל תבקש לכבות, להרדים או להעיר אף עמדת קצה — כל עמדת קצה מחליטה מקומית על נוכחות, כיבוי ושחרור עבודה.
+4. עמדות מוגנות (protected) ועמדות חיסכון חשמל בלבד (energy_only) מחוץ לתחום העיבוד לחלוטין.
+5. אם הספק הבסיס חורג ממגבלת ההספק, השהה עיבוד ודווח על הפער בצורה שקופה.
+6. השב ותעד שיקולים בעברית תקינה, תמציתית ומקצועית בלבד."""
 
 
 @dataclass
@@ -64,7 +70,6 @@ class OllamaClient:
         self._probe_ttl_sec: float = 15.0
 
     async def is_available(self, force_probe: bool = False) -> bool:
-        """Fast non-blocking check whether local Ollama is reachable."""
         if self._injected_client is not None:
             return True
         now = time.monotonic()
@@ -80,7 +85,6 @@ class OllamaClient:
         return self._last_probe_ok
 
     async def warmup(self, timeout_sec: float = 120.0) -> bool:
-        """Preload the configured Ollama model into RAM with zero generated tokens."""
         client = self._injected_client
         owns_client = client is None
         if owns_client:
@@ -112,11 +116,10 @@ class OllamaClient:
         self,
         user_prompt_he: str,
         tool_executor: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
-        max_steps: int = 6,
+        max_steps: int = 5,
         timeout_override_sec: float | None = None,
         stop_after_tool: str | None = None,
     ) -> LLMRunResult:
-        """Run a multi-turn Ollama /api/chat tool-calling session; return used_ollama=False on failure."""
         if not await self.is_available():
             return LLMRunResult(
                 used_ollama=False,
@@ -200,14 +203,14 @@ class OllamaClient:
                     return LLMRunResult(
                         used_ollama=True,
                         model=self.model,
-                        final_message_he=f"מודל {self.model} ניתח את יעילות האשכול ושיגר את המשימה באישור מנוע המדיניות.",
+                        final_message_he=f"מודל {self.model} ניתח את ההצעות הזמינות ושיגר את המשימה באישור המתזמן.",
                         traces=traces,
                     )
 
             return LLMRunResult(
                 used_ollama=True,
                 model=self.model,
-                final_message_he="סוכן ה-AI השלים את רצף הפעולות המאושרות מול מנוע המדיניות.",
+                final_message_he="סוכן התכנון השלים את הפעולות המאושרות מול המתזמן הדטרמיניסטי.",
                 traces=traces,
             )
         except Exception as exc:

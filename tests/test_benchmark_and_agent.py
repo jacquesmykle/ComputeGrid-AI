@@ -1,4 +1,4 @@
-"""Tests for 3-Mode Benchmark, Org Scale Simulator, and AI Orchestrator (Fallback + Mocked Ollama)."""
+"""Tests for Honest 3-Mode Benchmark, Repaired v2/Legacy Simulator, and AI Orchestrator."""
 
 from __future__ import annotations
 
@@ -15,47 +15,55 @@ from backend.app.engines.benchmark_engine import benchmark_engine
 from backend.app.engines.energy_engine import energy_engine
 from backend.app.engines.policy_engine import policy_engine
 from backend.app.models import AgentLog, Job, Node
-from backend.app.schemas import GoalSubmitRequest, OrgScaleSimulationRequest
+from backend.app.schemas import (
+    FinancialSimulationRequestV2,
+    GoalSubmitRequest,
+    LegacyOrgScaleSimulationRequest,
+)
 
 
 @pytest.mark.asyncio
-async def test_three_mode_benchmark_and_org_scale_simulator(db_session: AsyncSession) -> None:
+async def test_honest_three_mode_benchmark_and_v2_simulator(db_session: AsyncSession) -> None:
     bench = await benchmark_engine.run_benchmark(db_session, doc_count=500, deadline_sec=90)
     assert len(bench.modes) == 3
+    assert bench.is_modeled is True
+    # No unmeasured latency fabrication!
+    assert bench.measured_worker_stop_latency.sample_count == 0
+    assert bench.measured_worker_stop_latency.p50_ms is None
 
     by_mode = {m.mode: m for m in bench.modes}
     unmanaged = by_mode["unmanaged"]
-    rule_based = by_mode["rule_based"]
     ai = by_mode["autonomous_ai"]
-
-    # Autonomous AI must beat unmanaged and rule_based on energy, response latency, and human interventions
     assert ai.completion_time_sec < unmanaged.completion_time_sec
-    assert ai.energy_per_job_wh < rule_based.energy_per_job_wh < unmanaged.energy_per_job_wh
-    assert ai.user_return_response_ms < 1000.0
+    assert ai.user_return_response_ms is None  # unmeasured when no preemption has occurred yet
     assert ai.human_interventions == 0
-    assert ai.net_energy_savings_pct > rule_based.net_energy_savings_pct
 
-    # Enterprise Scale Simulator exact math check (20,000 -> 14.4M core-hours/month)
-    sim = energy_engine.simulate_enterprise_scale(OrgScaleSimulationRequest())
-    assert sim.available_workstations == 12000
-    assert sim.total_free_cores == 48000
-    assert sim.daily_core_hours == 480000.0
-    assert sim.monthly_core_hours == 14400000.0
-    assert sim.monthly_core_hours_millions == 14.4
-    assert sim.annual_savings_ils > 0
-    assert "תיאורטית" in sim.disclaimer_he
+    # V2 100-PC acceptance math
+    sim_v2 = energy_engine.simulate_v2(FinancialSimulationRequestV2())
+    assert sim_v2.monthly is not None
+    assert sim_v2.monthly.gross_saved_kwh == 250.8
+    assert sim_v2.monthly.offered_core_hours == 10560.0
+    assert sim_v2.monthly.useful_core_hours == 4752.0
+    assert sim_v2.monthly.extra_compute_kwh == 79.2
+    assert sim_v2.monthly.net_saved_kwh == 160.0
+    assert sim_v2.monthly.net_electricity_ils == 99.2
+
+    # Legacy v1 exact math check (20,000 * 60% * 4 * 10 * 30 = 14.4M)
+    sim_legacy = energy_engine.simulate_legacy_v1(LegacyOrgScaleSimulationRequest())
+    assert sim_legacy.available_workstations == 12000
+    assert sim_legacy.total_free_cores == 48000
+    assert sim_legacy.monthly_core_hours == 14400000.0
+    assert sim_legacy.monthly_core_hours_millions == 14.4
 
 
 @pytest.mark.asyncio
-async def test_ai_orchestrator_fallback_planning_replanning_and_completion(
+async def test_ai_orchestrator_fallback_planning_replanning_and_completion_without_forced_sleep(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    # Force unreachable Ollama URL so resilient deterministic Hebrew fallback executes immediately
     llm = OllamaClient(base_url="http://127.0.0.1:19999", model="qwen2.5:7b", timeout_sec=1.0)
     orch = AIOrchestrator(session_factory=db_session_factory, llm_client=llm)
 
     async with db_session_factory() as session:
-        # 1. Submit Demo Step 2 Hebrew Goal
         goal_res = await orch.submit_goal(
             session,
             GoalSubmitRequest(
@@ -67,37 +75,34 @@ async def test_ai_orchestrator_fallback_planning_replanning_and_completion(
         job_id = goal_res["job"]["id"]
         assigned = goal_res["job"]["assigned_node_ids"]
 
-        # Must pick high-efficiency subset and NOT pick legacy WS-06 or critical WS-07 or user_active WS-08/09
-        assert "WS-02" in assigned
-        assert "WS-03" in assigned
+        # Must only pick compute_only capable nodes — NEVER weak energy_only or protected nodes!
+        assert "WS-01" in assigned or "WS-02" in assigned
+        assert "WS-05" not in assigned
         assert "WS-06" not in assigned
         assert "WS-07" not in assigned
         assert "WS-08" not in assigned
+        assert "WS-09" not in assigned
 
-        # Legacy WS-06 should have been put to sleep [סימולציה] proactively
+        # Master NEVER remotely forces WS-06 to sleep!
         ws06 = await session.get(Node, "WS-06")
-        assert ws06 is not None and ws06.status == "sleep"
+        assert ws06 is not None and ws06.status != "sleep"
 
-    # 2. Simulate USER_RETURNED on WS-03 -> Orchestrator must autonomously replan and wake high-efficiency WS-10!
+    # Simulate USER_RETURNED on an assigned node -> orchestrator replans using remaining eligible donors
     async with db_session_factory() as session:
         ws03 = await session.get(Node, "WS-03")
         assert ws03 is not None
         ws03.status = "user_active"
+        ws03.presence_state = "active"
+        ws03.offer_active = False
         ws03.active_chunk_id = None
         await session.commit()
 
     await orch.handle_event("USER_RETURNED", {"node_id": "WS-03", "job_id": job_id, "controller_latency_ms": 140.0})
 
     async with db_session_factory() as session:
-        ws10 = await session.get(Node, "WS-10")
-        assert ws10 is not None
-        # WS-10 (491.7 docs/Wh) should have been woken from sleep to compensate!
-        assert ws10.status in {"available", "processing"}
-
         job = await session.get(Job, job_id)
         assert job is not None
         reallocated = json.loads(job.assigned_node_ids_json)
-        assert "WS-10" in reallocated
         assert "WS-03" not in reallocated
 
         replan_logs = list(
@@ -105,19 +110,18 @@ async def test_ai_orchestrator_fallback_planning_replanning_and_completion(
         )
         assert len(replan_logs) >= 1
 
-    # 3. Simulate sudden power cap -> Orchestrator must shed nodes to stay under cap
+    # Sudden tight power cap -> sheds/pauses compute without sleeping PCs
     async with db_session_factory() as session:
         await policy_engine.update_settings(session, max_cluster_power_watts=300.0)
     await orch.handle_event("POWER_CAP_CHANGED", {"max_cluster_power_watts": 300.0})
 
-    # 4. Simulate JOB_COMPLETED -> idle non-critical nodes sleep, WS-07 stays protected, Final Report builds
+    # Complete job -> Master logs completion & builds report without forcing remote sleep on WS-02/WS-07
     async with db_session_factory() as session:
         job = await session.get(Job, job_id)
         assert job is not None
         job.status = "completed"
         job.completed_docs = 500
         job.completed_chunks = job.total_chunks
-        # Release processing nodes to available as happens on final chunk completion
         for n in (await session.execute(select(Node).where(Node.status == "processing"))).scalars().all():
             n.status = "available"
             n.active_chunk_id = None
@@ -129,27 +133,27 @@ async def test_ai_orchestrator_fallback_planning_replanning_and_completion(
     async with db_session_factory() as session:
         ws07 = await session.get(Node, "WS-07")
         ws02 = await session.get(Node, "WS-02")
-        assert ws07 is not None and ws07.status == "user_active"  # Protected!
-        assert ws02 is not None and ws02.status == "sleep"  # Slept after completion!
+        assert ws07 is not None and ws07.status == "user_active"
+        assert ws02 is not None and ws02.status == "available"  # Never remotely slept!
 
         report = await orch.get_final_report(session, job_id=job_id)
         assert report.completed_docs == 500
         assert report.human_interventions == 0
         assert "WS-07" in report.critical_nodes_protected
-        assert report.enterprise_projection.monthly_core_hours_millions == 14.4
 
 
 @pytest.mark.asyncio
-async def test_ollama_mocked_tool_calling_loop(
+async def test_ollama_mocked_tool_calling_loop_no_power_tool_and_no_duplicate_on_timeout(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Verify multi-turn Ollama /api/chat tool-calling integration end-to-end via httpx MockTransport."""
+    """Verify multi-turn Ollama /api/chat tool-calling and ensure no remote power tool is exposed."""
     turn = {"count": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/api/chat"
         body = json.loads(request.content.decode("utf-8"))
-        assert body["model"] == "qwen2.5:7b"
+        tool_names = [t["function"]["name"] for t in body.get("tools", [])]
+        assert "set_node_power_state" not in tool_names
         turn["count"] += 1
         if turn["count"] == 1:
             return httpx.Response(
@@ -181,30 +185,13 @@ async def test_ollama_mocked_tool_calling_loop(
                                         "priority": "normal",
                                     },
                                 }
-                            },
-                            {
-                                "function": {
-                                    "name": "set_node_power_state",
-                                    "arguments": {
-                                        "node_id": "WS-06",
-                                        "target_state": "sleep",
-                                        "reason": "עמדה מיושנת בעלת יעילות נמוכה",
-                                    },
-                                }
-                            },
+                            }
                         ],
                     }
                 },
             )
-        return httpx.Response(
-            200,
-            json={
-                "message": {
-                    "role": "assistant",
-                    "content": "המשימה הופעלה על WS-02 ו-WS-03 באישור מנוע המדיניות, ו-WS-06 הועברה לשינה [סימולציה].",
-                }
-            },
-        )
+        # Simulate timeout on turn 3 AFTER job was already created -> MUST NOT create a duplicate fallback job!
+        raise httpx.ReadTimeout("simulated post-creation timeout")
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
@@ -214,14 +201,12 @@ async def test_ollama_mocked_tool_calling_loop(
         async with db_session_factory() as session:
             res = await orch.submit_goal(
                 session,
-                GoalSubmitRequest(goal_text_he="עבד 120 מסמכים ב-60 שניות וחסוך בחשמל"),
+                GoalSubmitRequest(goal_text_he="עבד 120 מסמכים ב-60 שניות"),
             )
             assert res["ok"] is True
-            assert res["planner_mode"] == "ollama"
-            assert res["job"]["assigned_node_ids"] == ["WS-02", "WS-03"]
-
-            ws06 = await session.get(Node, "WS-06")
-            assert ws06 is not None and ws06.status == "sleep"
+            assert res["job"]["total_docs"] == 120
+            all_jobs = list((await session.execute(select(Job))).scalars().all())
+            assert len(all_jobs) == 1  # Zero duplicate jobs on post-creation timeout!
     finally:
         await mock_client.aclose()
 

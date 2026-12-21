@@ -1,13 +1,17 @@
-"""Build a single-file air-gapped transfer archive for VMware ESXi deployment.
+"""Build an integrity-verified air-gapped transfer archive for VMware ESXi deployment.
 
-Packages source code, pre-built `backend/static/` RTL dashboard, `data/synthetic_docs.json`,
-and pre-cached ONNX weights (`models_cache/`) into `dist/computegrid_esxi_bundle.tar.gz`.
-Normalizes shell scripts (`scripts/*.sh`) to LF line endings so they execute cleanly on Ubuntu,
-and strictly excludes `.env`, `.venv/`, `node_modules/`, `*.db*`, `logs/`, and caches.
+Packages source code (Master, Site Gateway, Endpoint Agent, migrations), pre-built `backend/static/`
+RTL dashboard, `data/synthetic_docs.json`, `monitoring/prometheus.yml`, all Compose manifests &
+`.env.*.example` templates, and pre-cached ONNX weights (`models_cache/`) into
+`dist/computegrid_esxi_bundle.tar.gz` plus `dist/SHA256SUMS.txt`.
+
+Strictly excludes `.env`, `.env.master`, `.env.site-*`, `certs/`, `backups/`, `.venv/`,
+`node_modules/`, `*.db*`, `logs/`, and runtime caches so zero secrets ever enter the archive.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import tarfile
 from pathlib import Path
@@ -15,26 +19,37 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DIST_DIR = PROJECT_ROOT / "dist"
 ARCHIVE_PATH = DIST_DIR / "computegrid_esxi_bundle.tar.gz"
+CHECKSUMS_PATH = DIST_DIR / "SHA256SUMS.txt"
 
 INCLUDE_ROOT_FILES = [
     ".dockerignore",
     ".env.example",
+    ".env.master.example",
+    ".env.site-a.example",
+    ".env.site-b.example",
     ".gitignore",
     "Caddyfile",
     "DEPLOY_ESXI_GUIDE.md",
+    "SYSTEM_OVERVIEW.md",
     "Dockerfile.agent",
     "Dockerfile.backend",
+    "Dockerfile.gateway",
     "README.md",
-    "docker-compose.prod.yml",
     "docker-compose.yml",
+    "docker-compose.prod.yml",
+    "docker-compose.two-site-demo.yml",
+    "docker-compose.master.yml",
+    "docker-compose.site.yml",
     "pyproject.toml",
 ]
 
 INCLUDE_DIRS = [
     "backend",
     "endpoint_agent",
+    "site_gateway",
     "config",
     "data",
+    "monitoring",
     "scripts",
     "tests",
     "models_cache",
@@ -47,20 +62,33 @@ EXCLUDE_DIR_NAMES = {
     "node_modules",
     ".locks",
     "embeddings_output",
+    "certs",
+    "backups",
+    ".cg_local_ipc",
+    "logs",
 }
 
-EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".db", ".db-shm", ".db-wal"}
+EXCLUDE_EXACT_NAMES = {".env", ".env.master", ".env.site-a", ".env.site-b", ".lab_pids.json"}
+EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".db", ".db-shm", ".db-wal", ".key", ".pem"}
 
 
 def _should_skip(path: Path) -> bool:
     for part in path.parts:
         if part in EXCLUDE_DIR_NAMES:
             return True
-    if path.name == ".env" or path.name == ".lab_pids.json":
+    if path.name in EXCLUDE_EXACT_NAMES:
         return True
     if path.suffix.lower() in EXCLUDE_SUFFIXES:
         return True
     return False
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def build_bundle() -> Path:
@@ -68,6 +96,7 @@ def build_bundle() -> Path:
         PROJECT_ROOT / "backend" / "static" / "index.html",
         PROJECT_ROOT / "data" / "synthetic_docs.json",
         PROJECT_ROOT / "models_cache",
+        PROJECT_ROOT / "config" / "two_site_inventory.json",
     ]
     for req in required:
         if not req.exists():
@@ -79,14 +108,12 @@ def build_bundle() -> Path:
     file_count = 0
 
     with tarfile.open(ARCHIVE_PATH, "w:gz", compresslevel=6) as tar:
-        # Root files
         for name in INCLUDE_ROOT_FILES:
             fp = PROJECT_ROOT / name
             if fp.is_file():
                 tar.add(fp, arcname=f"ComputeGrid/{name}")
                 file_count += 1
 
-        # Directories
         for dname in INCLUDE_DIRS:
             root_dir = PROJECT_ROOT / dname
             if not root_dir.exists():
@@ -100,7 +127,6 @@ def build_bundle() -> Path:
 
                 arcname = f"ComputeGrid/{rel.as_posix()}"
                 if fp.suffix == ".sh":
-                    # Normalize CRLF -> LF and set executable bit for Ubuntu
                     raw_bytes = fp.read_bytes().replace(b"\r\n", b"\n")
                     info = tarfile.TarInfo(name=arcname)
                     info.size = len(raw_bytes)
@@ -110,13 +136,12 @@ def build_bundle() -> Path:
                     tar.add(fp, arcname=arcname)
                 file_count += 1
 
+    digest = _sha256_file(ARCHIVE_PATH)
+    CHECKSUMS_PATH.write_text(f"{digest}  {ARCHIVE_PATH.name}\n", encoding="utf-8")
+
     size_mb = ARCHIVE_PATH.stat().st_size / (1024 * 1024)
     print(f"Created air-gapped ESXi bundle: {ARCHIVE_PATH} ({file_count} files, {size_mb:.2f} MB)")
-    print("\nDeploy to your ESXi Ubuntu VM in 2 commands:")
-    print(f"  scp {ARCHIVE_PATH} <user>@<vm-ip>:~/")
-    print(
-        "  ssh <user>@<vm-ip> 'tar -xzf computegrid_esxi_bundle.tar.gz && cd ComputeGrid && bash scripts/start_vm_docker.sh'"
-    )
+    print(f"SHA-256: {digest} (saved to {CHECKSUMS_PATH})")
     return ARCHIVE_PATH
 
 

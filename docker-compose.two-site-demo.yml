@@ -1,0 +1,311 @@
+# ComputeGrid AI — Local / Single-Host Two-Site Demonstration Stack (Option 3)
+# Strict network isolation:
+#   - `master_net`: Caddy HTTPS proxy, Master FastAPI, PostgreSQL 16, Redis 7, Prometheus, and the 2 Site Gateways.
+#   - `site_a_net` (internal: true): Site A Gateway + 5 Site A endpoint agents (NO direct route to Master!).
+#   - `site_b_net` (internal: true): Site B Gateway + 5 Site B endpoint agents (NO direct route to Master!).
+# Physical OS shutdown/sleep remain HARD-DISABLED (`false`) in all containers.
+
+x-site-a-agent: &site-a-agent
+  build:
+    context: .
+    dockerfile: Dockerfile.agent
+  depends_on:
+    - gateway-site-a
+  networks:
+    - site_a_net
+  volumes:
+    - ./models_cache:/app/models_cache:ro
+  environment: &site-a-agent-env
+    SITE_ID: SITE-A
+    GATEWAY_URL: http://gateway-site-a:8101
+    MODEL_CACHE_DIR: /app/models_cache
+    LAB_NODES_PATH: /app/config/two_site_inventory.json
+    ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:-change-me-local-endpoint-token}"
+    ALLOW_REAL_OS_SLEEP: "false"
+    ALLOW_REAL_OS_SHUTDOWN: "false"
+    OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
+    ONNX_INTRA_OP_THREADS: "2"
+  restart: unless-stopped
+
+x-site-b-agent: &site-b-agent
+  build:
+    context: .
+    dockerfile: Dockerfile.agent
+  depends_on:
+    - gateway-site-b
+  networks:
+    - site_b_net
+  volumes:
+    - ./models_cache:/app/models_cache:ro
+  environment: &site-b-agent-env
+    SITE_ID: SITE-B
+    GATEWAY_URL: http://gateway-site-b:8102
+    MODEL_CACHE_DIR: /app/models_cache
+    LAB_NODES_PATH: /app/config/two_site_inventory.json
+    ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:-change-me-local-endpoint-token}"
+    ALLOW_REAL_OS_SLEEP: "false"
+    ALLOW_REAL_OS_SHUTDOWN: "false"
+    OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
+    ONNX_INTRA_OP_THREADS: "2"
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cg-demo-postgres
+    networks:
+      - master_net
+    environment:
+      POSTGRES_DB: computegrid
+      POSTGRES_USER: computegrid
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    volumes:
+      - cg_demo_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U computegrid -d computegrid"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: cg-demo-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    networks:
+      - master_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: cg-demo-prometheus
+    networks:
+      - master_net
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    restart: unless-stopped
+
+  proxy:
+    image: caddy:2.8-alpine
+    container_name: cg-demo-proxy
+    depends_on:
+      - backend
+    networks:
+      - master_net
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      HTTPS_DOMAIN: "${HTTPS_DOMAIN:-192-168-2-210.sslip.io}"
+      HTTPS_ALT_DOMAIN: "${HTTPS_ALT_DOMAIN:-192.168.2.210.nip.io}"
+      VM_LAN_IP: "${VM_LAN_IP:-192.168.2.210}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - cg_demo_caddy_data:/data
+      - cg_demo_caddy_config:/config
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: cg-demo-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - master_net
+    ports:
+      - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - ./models_cache:/app/models_cache:ro
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      DATABASE_URL: "postgresql+asyncpg://computegrid:${POSTGRES_PASSWORD}@postgres:5432/computegrid"
+      REDIS_URL: "redis://redis:6379/0"
+      DEPLOYMENT_TOPOLOGY: "two_site_demo"
+      AUTH_MODE: "${AUTH_MODE:-enforced}"
+      AUTH_SECRET_KEY: "${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY in .env}"
+      VIEWER_USERNAME: "${VIEWER_USERNAME:-viewer}"
+      VIEWER_PASSWORD: "${VIEWER_PASSWORD:?Set VIEWER_PASSWORD in .env}"
+      OPERATOR_USERNAME: "${OPERATOR_USERNAME:-operator}"
+      OPERATOR_PASSWORD: "${OPERATOR_PASSWORD:?Set OPERATOR_PASSWORD in .env}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}"
+      GATEWAY_TOKENS_JSON: "${GATEWAY_TOKENS_JSON:?Set GATEWAY_TOKENS_JSON in .env}"
+      ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in .env}"
+      LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-true}"
+      OLLAMA_URL: "${DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}"
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen2.5:7b}"
+      ALLOW_REAL_OS_SLEEP: "false"
+      ALLOW_REAL_OS_SHUTDOWN: "false"
+      OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
+      TWO_SITE_INVENTORY_PATH: "/app/config/two_site_inventory.json"
+    restart: unless-stopped
+
+  gateway-site-a:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    container_name: cg-demo-gw-site-a
+    depends_on:
+      - backend
+    networks:
+      - master_net
+      - site_a_net
+    environment:
+      SITE_ID: SITE-A
+      SITE_DISPLAY_NAME_HE: "אתר א׳"
+      GATEWAY_PORT: "8101"
+      MASTER_URL: "http://backend:8000"
+      GATEWAY_TOKEN: "${SITE_A_GATEWAY_TOKEN:?Set SITE_A_GATEWAY_TOKEN in .env}"
+      ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in .env}"
+      LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-true}"
+      INVENTORY_PATH: "/app/config/two_site_inventory.json"
+    restart: unless-stopped
+
+  gateway-site-b:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    container_name: cg-demo-gw-site-b
+    depends_on:
+      - backend
+    networks:
+      - master_net
+      - site_b_net
+    environment:
+      SITE_ID: SITE-B
+      SITE_DISPLAY_NAME_HE: "אתר ב׳"
+      GATEWAY_PORT: "8102"
+      MASTER_URL: "http://backend:8000"
+      GATEWAY_TOKEN: "${SITE_B_GATEWAY_TOKEN:?Set SITE_B_GATEWAY_TOKEN in .env}"
+      ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in .env}"
+      LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-true}"
+      INVENTORY_PATH: "/app/config/two_site_inventory.json"
+    restart: unless-stopped
+
+  # Site A Endpoints (5 isolated containers on site_a_net)
+  ws-01:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-01
+    cpus: "2.0"
+    mem_limit: 2g
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-01
+
+  ws-02:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-02
+    cpus: "2.0"
+    mem_limit: 2g
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-02
+
+  ws-05:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-05
+    cpus: "1.0"
+    mem_limit: 1536m
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-05
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-07:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-07
+    cpus: "1.0"
+    mem_limit: 1536m
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-07
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-09:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-09
+    cpus: "1.0"
+    mem_limit: 1536m
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-09
+      ONNX_INTRA_OP_THREADS: "1"
+
+  # Site B Endpoints (5 isolated containers on site_b_net)
+  ws-03:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-03
+    cpus: "2.0"
+    mem_limit: 2g
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-03
+
+  ws-04:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-04
+    cpus: "2.0"
+    mem_limit: 2g
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-04
+
+  ws-06:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-06
+    cpus: "1.0"
+    mem_limit: 1536m
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-06
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-08:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-08
+    cpus: "1.0"
+    mem_limit: 1536m
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-08
+      ONNX_INTRA_OP_THREADS: "1"
+
+  ws-10:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-10
+    cpus: "2.0"
+    mem_limit: 2g
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-10
+
+networks:
+  master_net:
+    driver: bridge
+  site_a_net:
+    driver: bridge
+    internal: true
+  site_b_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  cg_demo_pg_data:
+  cg_demo_caddy_data:
+  cg_demo_caddy_config:
