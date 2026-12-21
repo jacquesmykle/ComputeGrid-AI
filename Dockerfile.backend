@@ -13,6 +13,8 @@ COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --no-cache-dir -r /app/backend/requirements.txt
 
 COPY --chown=appuser:appuser backend /app/backend
+COPY --chown=appuser:appuser endpoint_agent /app/endpoint_agent
+COPY --chown=appuser:appuser source_app /app/source_app
 COPY --chown=appuser:appuser config /app/config
 COPY --chown=appuser:appuser data /app/data
 RUN mkdir -p /app/db /app/embeddings_output && chown -R appuser:appuser /app/db /app/embeddings_output

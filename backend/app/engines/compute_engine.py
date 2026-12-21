@@ -35,6 +35,7 @@ from backend.app.metrics import (
     SITE_FRESHNESS_SECONDS,
     SITE_GATEWAY_UP,
     STOP_LATENCY_MS,
+    WORKLOAD_ITEMS_COMMITTED_TOTAL,
 )
 from backend.app.models import (
     Chunk,
@@ -42,12 +43,24 @@ from backend.app.models import (
     ComputeOffer,
     DocumentResult,
     Job,
+    LabCommandRequest,
+    MaintenanceIncident,
     Node,
+    NodeHealthCheck,
     Site,
+    WorkloadDemand,
+    WorkloadInput,
+    WorkloadOutput,
     utcnow,
 )
 from backend.app.outbox import outbox_dispatcher
 from backend.app.ws_hub import ws_hub
+from endpoint_agent.executors import (
+    EXECUTOR_CATALOG,
+    validate_task_input_item,
+    validate_task_output_item,
+)
+from endpoint_agent.policy_provider import classify_performance_tier
 
 logger = logging.getLogger("computegrid.compute")
 
@@ -62,6 +75,10 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
 
 
 def serialize_site(site: Site) -> dict[str, Any]:
+    try:
+        gw_metrics = json.loads(site.gateway_metrics_json) if site.gateway_metrics_json else None
+    except Exception:
+        gw_metrics = None
     return {
         "site_id": site.site_id,
         "display_name_he": site.display_name_he,
@@ -75,6 +92,8 @@ def serialize_site(site: Site) -> dict[str, Any]:
         "status": site.status,
         "outage_count": site.outage_count,
         "reconnect_count": site.reconnect_count,
+        "lab_partitioned": bool(site.lab_partitioned),
+        "gateway_metrics": gw_metrics,
         "updated_at": site.updated_at.isoformat() if site.updated_at else utcnow().isoformat(),
     }
 
@@ -84,6 +103,12 @@ def serialize_node(node: Node) -> dict[str, Any]:
         fw = json.loads(node.forecast_window_json) if node.forecast_window_json else None
     except Exception:
         fw = None
+    try:
+        sup_execs = json.loads(node.supported_executors_json or '["rag_embeddings"]')
+        if not isinstance(sup_execs, list):
+            sup_execs = ["rag_embeddings"]
+    except Exception:
+        sup_execs = ["rag_embeddings"]
     return {
         "node_id": node.node_id,
         "site_id": node.site_id,
@@ -93,6 +118,17 @@ def serialize_node(node: Node) -> dict[str, Any]:
         "policy_group": node.policy_group,
         "org_role": node.org_role,
         "hardware_class": node.hardware_class,
+        "performance_tier": node.performance_tier,
+        "initial_cohort": node.initial_cohort,
+        "operational_state": node.operational_state,
+        "energy_saving_substate": node.energy_saving_substate,
+        "health_status": node.health_status,
+        "active_faults_count": node.active_faults_count,
+        "data_clearance": node.data_clearance,
+        "scratch_free_gb": round(node.scratch_free_gb, 2),
+        "network_speed_mbps": round(node.network_speed_mbps, 1),
+        "supported_executors": sup_execs,
+        "last_retest_at": node.last_retest_at.isoformat() if node.last_retest_at else None,
         "presence_state": node.presence_state,
         "connection_state": node.connection_state,
         "power_state": node.power_state,
@@ -169,6 +205,7 @@ def serialize_job(job: Job) -> dict[str, Any]:
         "title": job.title,
         "goal_text_he": job.goal_text_he,
         "task_type": job.task_type,
+        "executor_version": job.executor_version,
         "status": job.status,
         "priority": job.priority,
         "total_docs": job.total_docs,
@@ -180,6 +217,13 @@ def serialize_job(job: Job) -> dict[str, Any]:
         "assigned_node_ids": assigned_ids,
         "allowed_sites": allowed_sites,
         "selected_sites": selected_sites,
+        "data_label": job.data_label,
+        "unit_label": job.unit_label,
+        "demand_id": job.demand_id,
+        "source_agent_id": job.source_agent_id,
+        "external_job_id": job.external_job_id,
+        "input_digest": job.input_digest,
+        "result_digest": job.result_digest,
         "waiting_reason_code": job.waiting_reason_code,
         "waiting_reason_he": job.waiting_reason_he,
         "retry_count": job.retry_count,
@@ -275,7 +319,10 @@ class ComputeEngine:
         if isinstance(raw, dict):
             site_defs = list(raw.get("sites", []))
             profiles = list(raw.get("nodes", []))
-            policy_ver = str(raw.get("policy_version", "2026.12.v1"))
+            policy_ver = str(raw.get("policy_version", "2026.12.v2"))
+            tier_thresholds = (
+                raw.get("classification_thresholds") if isinstance(raw.get("classification_thresholds"), dict) else None
+            )
         else:
             site_defs = [
                 {
@@ -289,11 +336,13 @@ class ComputeEngine:
             ]
             profiles = list(raw)
             policy_ver = "legacy-lab-v1"
+            tier_thresholds = None
 
-        # Seed Sites
+        # Seed Sites (safely upgrading legacy 5-PC 450W cap to 10-PC 800W cap without losing history!)
         for sdef in site_defs:
             sid = str(sdef["site_id"])
             existing_site = await session.get(Site, sid)
+            target_cap = sdef.get("max_power_watts")
             if existing_site is None:
                 session.add(
                     Site(
@@ -303,25 +352,42 @@ class ComputeEngine:
                         gateway_connected=not settings.is_gateway_topology,
                         gateway_last_seen_at=utcnow() if not settings.is_gateway_topology else None,
                         gateway_protocol_version="2.0",
-                        max_power_watts=sdef.get("max_power_watts"),
-                        max_bandwidth_mbps=float(sdef.get("max_bandwidth_mbps", 100.0)),
+                        max_power_watts=target_cap,
+                        max_bandwidth_mbps=float(sdef.get("max_bandwidth_mbps", 200.0)),
                         link_cost_score=float(sdef.get("link_cost_score", 1.0)),
                         status="connected" if not settings.is_gateway_topology else "disconnected",
+                        lab_partitioned=False,
                     )
                 )
             elif force_reset:
                 existing_site.display_name_he = str(sdef.get("display_name_he", sid))
-                existing_site.max_power_watts = sdef.get("max_power_watts")
+                existing_site.max_power_watts = target_cap
+                existing_site.max_bandwidth_mbps = float(
+                    sdef.get("max_bandwidth_mbps", existing_site.max_bandwidth_mbps)
+                )
+                existing_site.lab_partitioned = False
+                existing_site.lab_partition_until = None
+                existing_site.lab_partition_reason = None
                 existing_site.updated_at = utcnow()
+            else:
+                if existing_site.max_power_watts == 450.0 and target_cap is not None and float(target_cap) > 450.0:
+                    existing_site.max_power_watts = float(target_cap)
+                    existing_site.updated_at = utcnow()
 
         nodes: list[Node] = []
+        all_executors = sorted(EXECUTOR_CATALOG.keys())
         for prof in profiles:
             nid = str(prof["node_id"])
             sid = str(prof.get("site_id", site_defs[0]["site_id"]))
             is_crit = bool(prof.get("is_critical", False))
             cores = int(prof["cpu_cores"])
             ram = int(prof["ram_gb"])
-            hw_class = "capable" if (cores >= 6 and ram >= 16) else ("weak" if (cores <= 4 and ram <= 8) else "unknown")
+            perf_tier = str(
+                prof.get("performance_tier") or classify_performance_tier(cores, float(ram), tier_thresholds)
+            )
+            hw_class = (
+                "capable" if perf_tier in {"strong", "medium"} else ("weak" if perf_tier == "weak" else "unknown")
+            )
             default_group = (
                 "protected"
                 if is_crit
@@ -334,6 +400,31 @@ class ComputeEngine:
             p_group = str(prof.get("policy_group", default_group))
             prot_reason = prof.get("protection_reason") or ("CRITICAL_OPERATIONS" if is_crit else None)
             org_role = str(prof.get("org_role", "critical_operations" if is_crit else "standard"))
+            init_fault = prof.get("initial_fault") if isinstance(prof.get("initial_fault"), dict) else None
+            has_init_fault = init_fault is not None and p_group != "protected"
+            init_cohort = str(
+                prof.get("initial_cohort")
+                or (
+                    "protected"
+                    if p_group == "protected"
+                    else (
+                        "faulty"
+                        if has_init_fault
+                        else (
+                            "weak"
+                            if p_group == "energy_only"
+                            else ("healthy_strong" if perf_tier == "strong" else "healthy_medium")
+                        )
+                    )
+                )
+            )
+            data_clearance = str(prof.get("data_clearance", "restricted" if p_group == "protected" else "internal"))
+            sup_execs = list(prof.get("allowed_workloads") or all_executors) if p_group == "compute_only" else []
+            dir_ctx_json = (
+                json.dumps(prof["directory_principal"], ensure_ascii=False)
+                if isinstance(prof.get("directory_principal"), dict)
+                else None
+            )
             init_state = str(prof.get("initial_state", "user_active" if p_group == "protected" else "available"))
             init_pres = str(
                 prof.get(
@@ -357,10 +448,46 @@ class ComputeEngine:
                 power_state=init_power,
                 off_watts=off_w,
             )
-            init_temp = 44.0 if init_state == "user_active" else (28.0 if init_state == "sleep" else 36.0)
+            init_temp = (
+                float(init_fault["temperature_c"])
+                if (has_init_fault and init_fault and "temperature_c" in init_fault)
+                else (44.0 if init_state == "user_active" else (28.0 if init_state == "sleep" else 36.0))
+            )
+            init_scratch = (
+                float(init_fault["scratch_free_gb"])
+                if (has_init_fault and init_fault and "scratch_free_gb" in init_fault)
+                else float(prof.get("scratch_free_gb", 24.0))
+            )
             # In gateway mode, NO dispatch before fresh offers arrive from connected agents!
+            # Faulty nodes NEVER offer before repair & retest!
             init_offer_active = (
-                (not settings.is_gateway_topology) and (p_group == "compute_only") and (init_state == "available")
+                (not settings.is_gateway_topology)
+                and (p_group == "compute_only")
+                and (init_state == "available")
+                and (not has_init_fault)
+            )
+            init_health = (
+                "unhealthy" if has_init_fault else ("healthy" if not settings.is_gateway_topology else "unknown")
+            )
+            init_op_state = (
+                "protected"
+                if p_group == "protected"
+                else (
+                    "unhealthy"
+                    if has_init_fault
+                    else (
+                        "energy_saving"
+                        if p_group == "energy_only"
+                        else (
+                            "compute_ready"
+                            if init_offer_active
+                            else ("temporarily_busy" if init_pres == "active" else "unknown")
+                        )
+                    )
+                )
+            )
+            init_energy_sub = (
+                ("off" if init_power == "simulated_off" else "eligible") if init_op_state == "energy_saving" else "none"
             )
 
             existing = await session.get(Node, nid)
@@ -374,6 +501,17 @@ class ComputeEngine:
                     policy_group=p_group,
                     org_role=org_role,
                     hardware_class=hw_class,
+                    performance_tier=perf_tier,
+                    initial_cohort=init_cohort,
+                    operational_state=init_op_state,
+                    energy_saving_substate=init_energy_sub,
+                    health_status=init_health,
+                    active_faults_count=1 if has_init_fault else 0,
+                    data_clearance=data_clearance,
+                    scratch_free_gb=init_scratch,
+                    network_speed_mbps=float(prof.get("network_speed_mbps", 100.0)),
+                    supported_executors_json=json.dumps(sup_execs),
+                    directory_context_json=dir_ctx_json,
                     presence_state=init_pres,
                     connection_state="disconnected",
                     power_state=init_power,
@@ -382,8 +520,8 @@ class ComputeEngine:
                     policy_version=policy_ver,
                     cpu_cores=cores,
                     ram_gb=ram,
-                    enforceable_cpu_cores=float(prof.get("onnx_threads", 2)),
-                    enforceable_ram_gb=min(float(ram), 2.0),
+                    enforceable_cpu_cores=float(prof.get("enforceable_cpu_cores", prof.get("onnx_threads", 2))),
+                    enforceable_ram_gb=float(prof.get("enforceable_ram_gb", min(float(ram), 2.0))),
                     gpu_profile=None,  # CPU-only lab reports 0 verified GPUs
                     modeled_gpu_label=prof.get("modeled_gpu_label") or prof.get("gpu_profile"),
                     verified_gpu_count=0,
@@ -418,6 +556,17 @@ class ComputeEngine:
                     existing.policy_group = p_group
                     existing.org_role = org_role
                     existing.hardware_class = hw_class
+                    existing.performance_tier = perf_tier
+                    existing.initial_cohort = init_cohort
+                    existing.operational_state = init_op_state
+                    existing.energy_saving_substate = init_energy_sub
+                    existing.health_status = init_health
+                    existing.active_faults_count = 1 if has_init_fault else 0
+                    existing.data_clearance = data_clearance
+                    existing.scratch_free_gb = init_scratch
+                    existing.network_speed_mbps = float(prof.get("network_speed_mbps", 100.0))
+                    existing.supported_executors_json = json.dumps(sup_execs)
+                    existing.directory_context_json = dir_ctx_json
                     existing.presence_state = init_pres
                     existing.power_state = init_power
                     existing.execution_state = "offering" if init_offer_active else "idle"
@@ -443,6 +592,19 @@ class ComputeEngine:
                     existing.measured_docs_per_sec = None
                     existing.efficiency_docs_per_wh = eff_score
                     existing.updated_at = utcnow()
+                else:
+                    # Non-destructive backfill of v2 metadata onto upgraded existing rows
+                    if existing.performance_tier == "unknown":
+                        existing.performance_tier = perf_tier
+                    if existing.initial_cohort == "unclassified":
+                        existing.initial_cohort = init_cohort
+                    if existing.supported_executors_json == '["rag_embeddings"]' and sup_execs:
+                        existing.supported_executors_json = json.dumps(sup_execs)
+                    if existing.directory_context_json is None and dir_ctx_json is not None:
+                        existing.directory_context_json = dir_ctx_json
+                    if existing.operational_state == "unknown":
+                        existing.operational_state = init_op_state
+                    existing.policy_version = policy_ver
                 nodes.append(existing)
 
         await session.commit()
@@ -454,18 +616,26 @@ class ComputeEngine:
         self.lab_epoch = policy.lab_epoch
         now = utcnow()
 
-        # Requeue any chunks whose leases expired while Master was down
-        chunks_res = await session.execute(select(Chunk).where(Chunk.status == "assigned"))
+        # Requeue any chunks whose leases or partial reconcile windows expired while Master was down
+        chunks_res = await session.execute(select(Chunk).where(Chunk.status.in_(["assigned", "reconciling"])))
         requeued = 0
         for ch in chunks_res.scalars().all():
-            exp = _ensure_utc(ch.lease_expires_at)
+            exp = _ensure_utc(ch.lease_expires_at if ch.status == "assigned" else ch.reconcile_until)
             if exp is None or now >= exp:
+                if ch.current_attempt_id:
+                    att = await session.get(ChunkAttempt, ch.current_attempt_id)
+                    if att and att.status in {"dispatched", "acked", "running"}:
+                        att.status = "expired"
+                        att.cancel_reason = "MASTER_RESTART_RECONCILE"
+                        att.ended_at = now
                 ch.status = "pending"
                 ch.assigned_node_id = None
                 ch.assigned_site_id = None
                 ch.current_attempt_id = None
                 ch.lease_id = None
                 ch.lease_expires_at = None
+                ch.reconcile_until = None
+                ch.input_released_at = None
                 requeued += 1
 
         # Expire stale offers from prior Master process
@@ -500,6 +670,65 @@ class ComputeEngine:
             "kill_switch_latched": policy.kill_switch_active,
         }
 
+    def _default_chunk_size_for_task(self, task_type: str) -> int:
+        if task_type == "rag_embeddings":
+            return settings.chunk_size_docs
+        if task_type == "ci_packaged_test":
+            return 2
+        if task_type in {"media_transcode", "numerical_simulation"}:
+            return 4
+        return 10
+
+    async def _load_chunk_items(
+        self,
+        session: AsyncSession,
+        job: Job,
+        chunk: Chunk,
+        *,
+        exclude_item_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Load uncommitted job-scoped items from WorkloadInput (preferred) or legacy synthetic docs."""
+        excluded = exclude_item_ids or set()
+        try:
+            chunk_item_ids = json.loads(chunk.item_ids_json or "[]")
+        except Exception:
+            chunk_item_ids = []
+
+        if chunk_item_ids:
+            needed = [iid for iid in chunk_item_ids if str(iid) not in excluded]
+            if not needed:
+                return []
+            rows = list(
+                (
+                    await session.execute(
+                        select(WorkloadInput)
+                        .where(WorkloadInput.job_id == job.id, WorkloadInput.item_id.in_(needed))
+                        .order_by(WorkloadInput.item_index.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    data = json.loads(r.payload_json)
+                    if isinstance(data, dict):
+                        data.setdefault("item_id", r.item_id)
+                        if job.task_type == "rag_embeddings":
+                            data.setdefault("doc_id", r.item_id)
+                        items.append(data)
+                except Exception as exc:
+                    logger.debug("Skipping malformed WorkloadInput row %s: %s", r.item_id, exc)
+                    continue
+            return items
+
+        # Legacy rag_embeddings dataset path
+        docs = self.get_chunk_documents(chunk.doc_start_idx, chunk.doc_end_idx, exclude_doc_ids=excluded)
+        for d in docs:
+            d.setdefault("item_id", d["doc_id"])
+        return docs
+
     async def create_job(
         self,
         session: AsyncSession,
@@ -518,18 +747,75 @@ class ComputeEngine:
         actor_role: str = "system",
         chunk_size: int | None = None,
         allow_queue_when_waiting: bool = False,
+        data_label: str = "internal",
+        required_cpu_cores: float = 0.5,
+        required_ram_gb: float = 0.5,
+        required_gpu_count: int = 0,
+        required_scratch_gb: float = 0.1,
+        required_bandwidth_mbps: float = 1.0,
+        retention_policy: str = "delete_after_ack",
+        demand_id: str | None = None,
+        source_agent_id: str | None = None,
+        external_job_id: str | None = None,
+        input_digest: str | None = None,
+        custom_items: list[dict[str, Any]] | None = None,
+        defer_dispatch: bool = False,
     ) -> tuple[Job | None, dict[str, Any]]:
-        """Validate via shared Policy/Eligibility gate, persist Job + Chunks, and dispatch or queue transparently."""
+        """Validate via shared Policy/Eligibility gate, persist Job + Inputs + Chunks, and dispatch or queue."""
         ok_task, task_code, task_he = is_task_type_executable(task_type)
         if not ok_task:
             verdict = await policy_engine.evaluate(
                 session,
                 action="start_job",
-                context={"task_type": task_type, "doc_count": doc_count},
+                context={"task_type": task_type, "doc_count": doc_count, "data_label": data_label},
                 actor=actor,
                 actor_role=actor_role,
             )
             return None, verdict.to_dict()
+
+        if allowed_sites is not None and len(allowed_sites) == 0:
+            verdict = await policy_engine.evaluate(
+                session,
+                action="start_job",
+                context={"task_type": task_type, "allowed_sites": [], "data_label": data_label},
+                actor=actor,
+                actor_role=actor_role,
+            )
+            return None, verdict.to_dict()
+
+        if data_label == "restricted":
+            verdict = await policy_engine.evaluate(
+                session,
+                action="start_job",
+                context={"task_type": task_type, "data_label": data_label},
+                actor=actor,
+                actor_role=actor_role,
+            )
+            return None, verdict.to_dict()
+
+        # Validate any inline custom items BEFORE persisting anything!
+        if custom_items is not None:
+            if not custom_items:
+                return None, {
+                    "approved": False,
+                    "verdict": "blocked",
+                    "rule_name": "EMPTY_WORKLOAD_INPUTS",
+                    "reason_he": "רשימת פריטי הקלט ריקה.",
+                }
+            for item in custom_items:
+                ok_item, err = validate_task_input_item(task_type, item)
+                if not ok_item:
+                    return None, {
+                        "approved": False,
+                        "verdict": "blocked",
+                        "rule_name": "INVALID_WORKLOAD_INPUT",
+                        "reason_he": f"קלט לא תקין או לא מאושר למשימה ({err}).",
+                    }
+            doc_count = len(custom_items)
+
+        spec = EXECUTOR_CATALOG[task_type]
+        eff_req_cpu = max(required_cpu_cores, spec.min_cpu_cores)
+        eff_req_ram = max(required_ram_gb, spec.min_ram_gb)
 
         policy = await policy_engine.get_state(session)
         all_nodes = list((await session.execute(select(Node))).scalars().all())
@@ -539,11 +825,25 @@ class ComputeEngine:
             verdict = await policy_engine.evaluate(
                 session,
                 action="start_job",
-                context={"task_type": task_type, "node_ids": node_ids or []},
+                context={"task_type": task_type, "node_ids": node_ids or [], "data_label": data_label},
                 actor=actor,
                 actor_role=actor_role,
             )
             return None, verdict.to_dict()
+
+        eval_ctx = {
+            "task_type": task_type,
+            "allowed_sites": allowed_sites,
+            "data_label": data_label,
+            "required_cpu_cores": eff_req_cpu,
+            "required_ram_gb": eff_req_ram,
+            "required_gpu_count": required_gpu_count,
+            "required_scratch_gb": required_scratch_gb,
+            "required_bandwidth_mbps": required_bandwidth_mbps,
+            "doc_count": doc_count,
+            "deadline_sec": deadline_sec,
+            "power_cap_watts": power_cap_watts,
+        }
 
         # If caller explicitly passed node_ids, validate every requested node via PolicyEngine
         if node_ids:
@@ -551,14 +851,7 @@ class ComputeEngine:
                 session,
                 action="start_job",
                 target_node_id=None,
-                context={
-                    "task_type": task_type,
-                    "node_ids": node_ids,
-                    "allowed_sites": allowed_sites,
-                    "doc_count": doc_count,
-                    "deadline_sec": deadline_sec,
-                    "power_cap_watts": power_cap_watts,
-                },
+                context={**eval_ctx, "node_ids": node_ids},
                 actor=actor,
                 actor_role=actor_role,
             )
@@ -566,9 +859,9 @@ class ComputeEngine:
                 return None, verdict.to_dict()
             selected_ids = list(node_ids)
             selected_sites = sorted({n.site_id for n in all_nodes if n.node_id in set(selected_ids)})
-            waiting_code = None
-            waiting_he = None
-            initial_job_status = "running"
+            waiting_code = "AWAITING_INPUT_UPLOAD" if defer_dispatch else None
+            waiting_he = "ממתין להעלאת פריטי קלט מה-Server Agent." if defer_dispatch else None
+            initial_job_status = "queued" if defer_dispatch else "running"
         else:
             plan = select_and_rank_targets(
                 all_nodes=all_nodes,
@@ -576,43 +869,64 @@ class ComputeEngine:
                 policy=policy,
                 task_type=task_type,
                 allowed_sites=allowed_sites,
+                data_label=data_label,
+                required_cpu_cores=eff_req_cpu,
+                required_ram_gb=eff_req_ram,
+                required_gpu_count=required_gpu_count,
+                required_scratch_gb=required_scratch_gb,
+                required_bandwidth_mbps=required_bandwidth_mbps,
                 job_power_cap_watts=power_cap_watts,
             )
             selected_ids = [n.node_id for n in plan.selected_nodes]
             selected_sites = list(plan.selected_sites)
-            waiting_code = plan.waiting_reason_code
-            waiting_he = plan.waiting_reason_he
+            waiting_code = "AWAITING_INPUT_UPLOAD" if defer_dispatch else plan.waiting_reason_code
+            waiting_he = "ממתין להעלאת פריטי קלט מה-Server Agent." if defer_dispatch else plan.waiting_reason_he
 
-            if not selected_ids:
-                if not allow_queue_when_waiting and not settings.is_gateway_topology and not allowed_sites:
+            # Immediately reject impossible GPU/clearance demands rather than silently queuing forever
+            if not selected_ids and plan.waiting_reason_code in {"NO_VERIFIED_GPU", "DATA_CLEARANCE_DENIED"}:
+                verdict = await policy_engine.evaluate(
+                    session,
+                    action="start_job",
+                    context={**eval_ctx, "node_ids": []},
+                    actor=actor,
+                    actor_role=actor_role,
+                )
+                return None, {
+                    "approved": False,
+                    "verdict": "blocked",
+                    "rule_name": plan.waiting_reason_code,
+                    "reason_he": plan.waiting_reason_he or "אין עמדות תואמות לדרישות המשימה.",
+                }
+
+            if not selected_ids or defer_dispatch:
+                if (
+                    not defer_dispatch
+                    and not allow_queue_when_waiting
+                    and not settings.is_gateway_topology
+                    and not allowed_sites
+                ):
                     return None, {
                         "approved": False,
                         "verdict": "blocked",
                         "rule_name": waiting_code or "NO_ELIGIBLE_NODES",
                         "reason_he": waiting_he or "אין עמדות זמינות לביצוע המשימה בהתאם למדיניות הארגון.",
                     }
-                # Queue transparently with explicit waiting reason!
                 initial_job_status = "queued"
                 verdict = await policy_engine.evaluate(
                     session,
                     action="start_job",
-                    context={"task_type": task_type, "node_ids": [], "allowed_sites": allowed_sites, "queued": True},
+                    context={**eval_ctx, "node_ids": [], "queued": True},
                     actor=actor,
                     actor_role=actor_role,
                 )
+                if not verdict.approved:
+                    return None, verdict.to_dict()
             else:
                 initial_job_status = "running"
                 verdict = await policy_engine.evaluate(
                     session,
                     action="start_job",
-                    context={
-                        "task_type": task_type,
-                        "node_ids": selected_ids,
-                        "allowed_sites": allowed_sites,
-                        "doc_count": doc_count,
-                        "deadline_sec": deadline_sec,
-                        "power_cap_watts": power_cap_watts,
-                    },
+                    context={**eval_ctx, "node_ids": selected_ids},
                     actor=actor,
                     actor_role=actor_role,
                 )
@@ -620,14 +934,15 @@ class ComputeEngine:
                     return None, verdict.to_dict()
 
         job_id = f"JOB-{uuid.uuid4().hex[:8].upper()}"
-        effective_chunk_size = chunk_size or settings.chunk_size_docs
-        total_chunks = max(1, math.ceil(doc_count / effective_chunk_size))
+        effective_chunk_size = chunk_size or self._default_chunk_size_for_task(task_type)
+        total_chunks = 0 if defer_dispatch else max(1, math.ceil(doc_count / effective_chunk_size))
 
         job = Job(
             id=job_id,
             title=title,
             goal_text_he=goal_text_he,
             task_type=task_type,
+            executor_version=spec.executor_version,
             status=initial_job_status,
             priority=priority,
             total_docs=doc_count,
@@ -637,9 +952,22 @@ class ComputeEngine:
             deadline_sec=deadline_sec,
             power_cap_watts=power_cap_watts,
             assigned_node_ids_json=json.dumps(selected_ids),
+            explicit_node_ids_json=json.dumps(node_ids or []),
             allowed_sites_json=json.dumps(allowed_sites or []),
             selected_sites_json=json.dumps(selected_sites),
-            data_locality_mode="site_restricted" if allowed_sites else "any_eligible_site",
+            data_locality_mode="site_restricted" if allowed_sites is not None else "any_eligible_site",
+            data_label=data_label,
+            source_agent_id=source_agent_id,
+            external_job_id=external_job_id,
+            demand_id=demand_id,
+            required_cpu_cores=eff_req_cpu,
+            required_ram_gb=eff_req_ram,
+            required_gpu_count=required_gpu_count,
+            required_scratch_gb=required_scratch_gb,
+            required_bandwidth_mbps=required_bandwidth_mbps,
+            unit_label=spec.unit_label,
+            input_digest=input_digest,
+            retention_policy=retention_policy,
             waiting_reason_code=waiting_code,
             waiting_reason_he=waiting_he,
             accounting_version="v2",
@@ -649,30 +977,161 @@ class ComputeEngine:
         session.add(job)
         await session.flush()
 
-        for idx in range(total_chunks):
-            start_i = idx * effective_chunk_size
-            end_i = min(doc_count, start_i + effective_chunk_size)
-            session.add(
-                Chunk(
-                    id=f"{job_id}-C{idx + 1:03d}",
-                    job_id=job_id,
-                    chunk_index=idx,
-                    doc_start_idx=start_i,
-                    doc_end_idx=end_i,
-                    doc_count=end_i - start_i,
-                    status="pending",
-                    input_version="v2",
+        if custom_items is not None:
+            for idx, item in enumerate(custom_items):
+                iid = str(item.get("item_id") or item.get("doc_id") or f"ITEM-{idx + 1:04d}")
+                item_copy = {**item, "item_id": iid}
+                if task_type == "rag_embeddings":
+                    item_copy.setdefault("doc_id", iid)
+                p_json = json.dumps(item_copy, ensure_ascii=False, sort_keys=True)
+                session.add(
+                    WorkloadInput(
+                        job_id=job_id,
+                        demand_id=demand_id,
+                        item_index=idx,
+                        item_id=iid,
+                        payload_json=p_json,
+                        input_digest=hashlib.sha256(p_json.encode("utf-8")).hexdigest()[:16],
+                        input_version="v2",
+                    )
                 )
-            )
+            if not defer_dispatch:
+                for cidx in range(total_chunks):
+                    start_i = cidx * effective_chunk_size
+                    end_i = min(doc_count, start_i + effective_chunk_size)
+                    batch_ids = [
+                        str(custom_items[k].get("item_id") or custom_items[k].get("doc_id") or f"ITEM-{k + 1:04d}")
+                        for k in range(start_i, end_i)
+                    ]
+                    session.add(
+                        Chunk(
+                            id=f"{job_id}-C{cidx + 1:03d}",
+                            job_id=job_id,
+                            chunk_index=cidx,
+                            doc_start_idx=start_i,
+                            doc_end_idx=end_i,
+                            doc_count=len(batch_ids),
+                            item_ids_json=json.dumps(batch_ids),
+                            status="pending",
+                            input_version="v2",
+                        )
+                    )
+        elif not defer_dispatch:
+            for idx in range(total_chunks):
+                start_i = idx * effective_chunk_size
+                end_i = min(doc_count, start_i + effective_chunk_size)
+                session.add(
+                    Chunk(
+                        id=f"{job_id}-C{idx + 1:03d}",
+                        job_id=job_id,
+                        chunk_index=idx,
+                        doc_start_idx=start_i,
+                        doc_end_idx=end_i,
+                        doc_count=end_i - start_i,
+                        status="pending",
+                        input_version="v2",
+                    )
+                )
 
         await session.commit()
         await session.refresh(job)
         await ws_hub.broadcast_dashboard("job_updated", serialize_job(job))
 
-        if initial_job_status == "running":
+        if initial_job_status == "running" and not defer_dispatch:
             await self.dispatch_pending_chunks(session)
             await session.refresh(job)
         return job, verdict.to_dict()
+
+    async def add_job_inputs(
+        self,
+        session: AsyncSession,
+        *,
+        job: Job,
+        demand_id: str | None,
+        items: list[dict[str, Any]],
+        start_index: int = 0,
+        input_version: str = "v1",
+        finalize: bool = False,
+    ) -> dict[str, Any]:
+        """Validate & upload bounded job-scoped input items and materialize chunks upon finalize."""
+        for item in items:
+            ok_item, err = validate_task_input_item(job.task_type, item)
+            if not ok_item:
+                return {"ok": False, "error": f"INVALID_WORKLOAD_INPUT: {err}"}
+
+        inserted = 0
+        for offset, item in enumerate(items):
+            idx = start_index + offset
+            iid = str(item.get("item_id") or item.get("doc_id") or f"ITEM-{idx + 1:04d}")
+            item_copy = {**item, "item_id": iid}
+            if job.task_type == "rag_embeddings":
+                item_copy.setdefault("doc_id", iid)
+            existing = (
+                await session.execute(
+                    select(WorkloadInput).where(WorkloadInput.job_id == job.id, WorkloadInput.item_id == iid)
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                p_json = json.dumps(item_copy, ensure_ascii=False, sort_keys=True)
+                session.add(
+                    WorkloadInput(
+                        job_id=job.id,
+                        demand_id=demand_id,
+                        item_index=idx,
+                        item_id=iid,
+                        payload_json=p_json,
+                        input_digest=hashlib.sha256(p_json.encode("utf-8")).hexdigest()[:16],
+                        input_version=input_version,
+                    )
+                )
+                inserted += 1
+
+        await session.flush()
+        total_chunks = job.total_chunks
+        if finalize:
+            all_inputs = list(
+                (
+                    await session.execute(
+                        select(WorkloadInput)
+                        .where(WorkloadInput.job_id == job.id)
+                        .order_by(WorkloadInput.item_index.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            existing_chunks = list((await session.execute(select(Chunk).where(Chunk.job_id == job.id))).scalars().all())
+            if not existing_chunks and all_inputs:
+                csize = self._default_chunk_size_for_task(job.task_type)
+                total_chunks = max(1, math.ceil(len(all_inputs) / csize))
+                for cidx in range(total_chunks):
+                    sub = all_inputs[cidx * csize : (cidx + 1) * csize]
+                    session.add(
+                        Chunk(
+                            id=f"{job.id}-C{cidx + 1:03d}",
+                            job_id=job.id,
+                            chunk_index=cidx,
+                            doc_start_idx=cidx * csize,
+                            doc_end_idx=cidx * csize + len(sub),
+                            doc_count=len(sub),
+                            item_ids_json=json.dumps([r.item_id for r in sub]),
+                            status="pending",
+                            input_version=input_version,
+                        )
+                    )
+                job.total_docs = len(all_inputs)
+                job.total_chunks = total_chunks
+                job.waiting_reason_code = None
+                job.waiting_reason_he = None
+                if demand_id:
+                    dem = await session.get(WorkloadDemand, demand_id)
+                    if dem and dem.status == "submitted":
+                        dem.status = "queued"
+
+        await session.commit()
+        if finalize:
+            await self.dispatch_pending_chunks(session)
+        return {"ok": True, "inserted": inserted, "finalized": finalize, "total_chunks": total_chunks}
 
     async def dispatch_pending_chunks(self, session: AsyncSession) -> int:
         """Atomically reserve offers, create leases/attempts + outbox events, and dispatch pending chunks."""
@@ -696,9 +1155,12 @@ class ComputeEngine:
 
             for job in active_jobs:
                 try:
-                    allowed_sites = json.loads(job.allowed_sites_json or "[]")
+                    allowed_sites_raw = json.loads(job.allowed_sites_json or "[]")
                 except Exception:
-                    allowed_sites = []
+                    allowed_sites_raw = []
+                effective_allowed_sites: list[str] | None = (
+                    allowed_sites_raw if job.data_locality_mode == "site_restricted" else (allowed_sites_raw or None)
+                )
                 try:
                     explicit_ids = json.loads(job.assigned_node_ids_json or "[]")
                 except Exception:
@@ -714,15 +1176,21 @@ class ComputeEngine:
                     continue
 
                 # Use shared scheduler to rank currently eligible nodes
-                # In gateway mode or when job was queued/failover-requeued, dynamically pick across all eligible sites!
+                # Preserve explicit allowed_sites across all retries; allow cross-node failover in gateway mode
                 cand_filter = explicit_ids if (explicit_ids and not settings.is_gateway_topology) else None
                 plan = select_and_rank_targets(
                     all_nodes=all_nodes,
                     sites_by_id=sites_by_id,
                     policy=policy,
                     task_type=job.task_type,
-                    allowed_sites=allowed_sites or None,
+                    allowed_sites=effective_allowed_sites,
                     candidate_node_ids=cand_filter,
+                    data_label=job.data_label,
+                    required_cpu_cores=job.required_cpu_cores,
+                    required_ram_gb=job.required_ram_gb,
+                    required_gpu_count=job.required_gpu_count,
+                    required_scratch_gb=job.required_scratch_gb,
+                    required_bandwidth_mbps=job.required_bandwidth_mbps,
                     job_power_cap_watts=job.power_cap_watts,
                     now_utc=now,
                 )
@@ -744,6 +1212,10 @@ class ComputeEngine:
                     job.started_at = job.started_at or now
                     job.waiting_reason_code = None
                     job.waiting_reason_he = None
+                    if job.demand_id:
+                        dem = await session.get(WorkloadDemand, job.demand_id)
+                        if dem and dem.status in {"submitted", "queued"}:
+                            dem.status = "running"
 
                 selected_sites_set = set(json.loads(job.selected_sites_json or "[]"))
                 assigned_nodes_set = set(explicit_ids)
@@ -757,7 +1229,13 @@ class ComputeEngine:
                             "job_id": job.id,
                             "chunk_id": chunk.id,
                             "task_type": job.task_type,
-                            "allowed_sites": allowed_sites or None,
+                            "allowed_sites": effective_allowed_sites,
+                            "data_label": job.data_label,
+                            "required_cpu_cores": job.required_cpu_cores,
+                            "required_ram_gb": job.required_ram_gb,
+                            "required_gpu_count": job.required_gpu_count,
+                            "required_scratch_gb": job.required_scratch_gb,
+                            "required_bandwidth_mbps": job.required_bandwidth_mbps,
                             "power_cap_watts": job.power_cap_watts,
                         },
                         actor="system",
@@ -770,15 +1248,13 @@ class ComputeEngine:
                     lease_exp = now + timedelta(seconds=settings.chunk_lease_ttl_sec)
                     ack_dead = now + timedelta(seconds=settings.chunk_ack_timeout_sec)
 
-                    # Only dispatch uncommitted documents (resume from committed micro-batches!)
+                    # Only dispatch uncommitted items (resume from committed micro-batches!)
                     try:
                         committed_ids = set(json.loads(chunk.committed_doc_ids_json or "[]"))
                     except Exception:
                         committed_ids = set()
-                    docs = self.get_chunk_documents(
-                        chunk.doc_start_idx, chunk.doc_end_idx, exclude_doc_ids=committed_ids
-                    )
-                    if not docs:
+                    items = await self._load_chunk_items(session, job, chunk, exclude_item_ids=committed_ids)
+                    if not items:
                         chunk.status = "completed"
                         chunk.completed_docs_in_chunk = chunk.doc_count
                         chunk.completed_at = now
@@ -808,24 +1284,28 @@ class ComputeEngine:
                         lease_id=lease_id,
                         offer_id=node.offer_id,
                         status="dispatched",
-                        docs_assigned=len(docs),
+                        docs_assigned=len(items),
                         lease_expires_at=lease_exp,
                         ack_deadline_at=ack_dead,
                         started_at=now,
                     )
                     session.add(attempt)
 
+                    use_two_phase = settings.is_gateway_topology
                     chunk.status = "assigned"
                     chunk.assigned_node_id = node.node_id
                     chunk.assigned_site_id = node.site_id
                     chunk.current_attempt_id = attempt_id
                     chunk.lease_id = lease_id
                     chunk.lease_expires_at = lease_exp
+                    chunk.reconcile_until = None
+                    chunk.input_released_at = None if use_two_phase else now
                     chunk.assigned_at = now
                     chunk.attempts += 1
 
                     node.status = "processing"
                     node.execution_state = "executing"
+                    node.operational_state = "computing"
                     node.active_chunk_id = chunk.id
                     node.active_job_id = job.id
                     node.cpu_percent = min(policy.max_cpu_percent, 74.0)
@@ -846,24 +1326,56 @@ class ComputeEngine:
                     job.selected_sites_json = json.dumps(sorted(selected_sites_set))
                     job.assigned_node_ids_json = json.dumps(sorted(assigned_nodes_set))
 
-                    cmd_payload = {
-                        "command": "ASSIGN_CHUNK",
-                        "job_id": job.id,
-                        "chunk_id": chunk.id,
-                        "attempt_id": attempt_id,
-                        "lease_id": lease_id,
-                        "lease_ttl_sec": settings.chunk_lease_ttl_sec,
-                        "input_version": chunk.input_version,
-                        "site_id": node.site_id,
-                        "node_id": node.node_id,
-                        "task_type": job.task_type,
-                        "doc_start_idx": chunk.doc_start_idx,
-                        "doc_end_idx": chunk.doc_end_idx,
-                        "documents": docs,
-                    }
+                    if use_two_phase:
+                        # Phase 1: OFFER_ASSIGNMENT (metadata only — input payload withheld until verified ACK!)
+                        cmd_payload: dict[str, Any] = {
+                            "command": "OFFER_ASSIGNMENT",
+                            "payload_mode": "two_phase",
+                            "job_id": job.id,
+                            "chunk_id": chunk.id,
+                            "attempt_id": attempt_id,
+                            "lease_id": lease_id,
+                            "offer_id": node.offer_id,
+                            "policy_version": node.policy_version,
+                            "lease_ttl_sec": settings.chunk_lease_ttl_sec,
+                            "input_version": chunk.input_version,
+                            "site_id": node.site_id,
+                            "node_id": node.node_id,
+                            "task_type": job.task_type,
+                            "executor_version": job.executor_version,
+                            "data_label": job.data_label,
+                            "item_count": len(items),
+                            "doc_start_idx": chunk.doc_start_idx,
+                            "doc_end_idx": chunk.doc_end_idx,
+                        }
+                        topic = "OFFER_ASSIGNMENT"
+                    else:
+                        cmd_payload = {
+                            "command": "ASSIGN_CHUNK",
+                            "payload_mode": "inline",
+                            "job_id": job.id,
+                            "chunk_id": chunk.id,
+                            "attempt_id": attempt_id,
+                            "lease_id": lease_id,
+                            "offer_id": node.offer_id,
+                            "policy_version": node.policy_version,
+                            "lease_ttl_sec": settings.chunk_lease_ttl_sec,
+                            "input_version": chunk.input_version,
+                            "site_id": node.site_id,
+                            "node_id": node.node_id,
+                            "task_type": job.task_type,
+                            "executor_version": job.executor_version,
+                            "data_label": job.data_label,
+                            "doc_start_idx": chunk.doc_start_idx,
+                            "doc_end_idx": chunk.doc_end_idx,
+                            "documents": items if job.task_type == "rag_embeddings" else [],
+                            "items": items,
+                        }
+                        topic = "ASSIGN_CHUNK"
+
                     outbox_ev = await outbox_dispatcher.enqueue(
                         session,
-                        topic="ASSIGN_CHUNK",
+                        topic=topic,
                         site_id=node.site_id,
                         node_id=node.node_id,
                         payload=cmd_payload,
@@ -901,16 +1413,30 @@ class ComputeEngine:
         reason_code: str | None = None,
         reason_he: str | None = None,
     ) -> dict[str, Any]:
-        """Handle explicit worker/gateway assignment ACK or REJECT."""
+        """Handle explicit worker/gateway assignment ACK or REJECT, releasing payload only after verified ACK."""
         now = utcnow()
         chunk = await session.get(Chunk, chunk_id)
+        job = await session.get(Job, job_id)
         node = await session.get(Node, node_id)
         attempt = await session.get(ChunkAttempt, attempt_id) if attempt_id else None
 
-        if chunk is None or (attempt_id and chunk.current_attempt_id != attempt_id):
+        if chunk is None or job is None or (attempt_id and chunk.current_attempt_id != attempt_id):
             return {"ok": False, "reason": "stale_attempt"}
         if lease_id and chunk.lease_id and chunk.lease_id != lease_id:
             return {"ok": False, "reason": "lease_mismatch"}
+
+        if accepted:
+            policy = await policy_engine.get_state(session)
+            if (
+                policy.kill_switch_active
+                or node is None
+                or node.status == "user_active"
+                or node.health_status == "unhealthy"
+                or node.policy_group != "compute_only"
+            ):
+                accepted = False
+                reason_code = "POST_OFFER_INELIGIBLE"
+                reason_he = "תנאי העמדה או עצירת החירום השתנו לפני שחרור הקלט."
 
         if accepted:
             if attempt:
@@ -918,10 +1444,42 @@ class ComputeEngine:
                 attempt.acked_at = now
                 started = _ensure_utc(attempt.started_at) or now
                 attempt.ack_latency_ms = round(max(0.1, (now - started).total_seconds() * 1000.0), 2)
-            await session.commit()
-            return {"ok": True, "accepted": True}
 
-        # Assignment rejected by endpoint or gateway -> immediately release & requeue cleanly
+            payload_delivered = False
+            if chunk.input_released_at is None and node is not None:
+                # Phase 2: verified acceptance received -> release bounded input payload!
+                try:
+                    committed_ids = set(json.loads(chunk.committed_doc_ids_json or "[]"))
+                except Exception:
+                    committed_ids = set()
+                items = await self._load_chunk_items(session, job, chunk, exclude_item_ids=committed_ids)
+                chunk.input_released_at = now
+                await session.commit()
+                deliver_cmd = {
+                    "command": "DELIVER_PAYLOAD",
+                    "job_id": job.id,
+                    "chunk_id": chunk.id,
+                    "attempt_id": attempt_id or chunk.current_attempt_id,
+                    "lease_id": lease_id or chunk.lease_id,
+                    "site_id": node.site_id,
+                    "node_id": node.node_id,
+                    "task_type": job.task_type,
+                    "executor_version": job.executor_version,
+                    "input_version": chunk.input_version,
+                    "documents": items if job.task_type == "rag_embeddings" else [],
+                    "items": items,
+                }
+                payload_delivered = await ws_hub.send_agent_command(
+                    node.node_id,
+                    deliver_cmd,
+                    site_id=node.site_id,
+                    prefer_gateway=settings.is_gateway_topology,
+                )
+            else:
+                await session.commit()
+            return {"ok": True, "accepted": True, "payload_delivered": payload_delivered}
+
+        # Assignment rejected by endpoint or gateway -> immediately release & requeue cleanly without leaking input!
         if attempt:
             attempt.status = "cancelled"
             attempt.cancel_reason = reason_code or "ASSIGNMENT_REJECTED"
@@ -936,6 +1494,7 @@ class ComputeEngine:
         chunk.current_attempt_id = None
         chunk.lease_id = None
         chunk.lease_expires_at = None
+        chunk.input_released_at = None
         chunk.error_message = reason_he or reason_code
 
         if node and node.active_chunk_id == chunk_id:
@@ -945,6 +1504,8 @@ class ComputeEngine:
             if node.status == "processing":
                 node.status = "available"
             node.execution_state = "idle"
+            if node.operational_state == "computing":
+                node.operational_state = "temporarily_busy"
 
         await session.commit()
         if node:
@@ -952,7 +1513,7 @@ class ComputeEngine:
         await self.dispatch_pending_chunks(session)
         return {"ok": True, "accepted": False, "requeued": True}
 
-    async def _commit_document_outputs(
+    async def _commit_workload_outputs(
         self,
         session: AsyncSession,
         *,
@@ -961,55 +1522,77 @@ class ComputeEngine:
         node: Node,
         attempt_id: str | None,
         doc_outputs: list[dict[str, Any]],
-        fallback_doc_count: int,
+        item_outputs: list[dict[str, Any]],
         embedding_dim: int,
         avg_vector_norm: float,
-    ) -> tuple[int, int]:
-        """Persist actual per-document vectors to approved result store BEFORE crediting work.
+    ) -> tuple[int, int, int]:
+        """Validate & durably persist real per-item outputs BEFORE crediting any work (ZERO placeholder fallback!).
 
-        Returns (newly_committed_count, repeated_duplicate_count).
+        Returns (newly_committed_count, repeated_duplicate_count, rejected_invalid_count).
         """
         committed_new = 0
         repeated = 0
-        valid_doc_ids = {f"DOC-{i + 1:04d}" for i in range(chunk.doc_start_idx, chunk.doc_end_idx)}
+        rejected_invalid = 0
 
-        # If caller supplied real per-document vectors (new v2 worker), validate & store each vector!
-        if doc_outputs:
-            for item in doc_outputs:
+        try:
+            explicit_item_ids = set(json.loads(chunk.item_ids_json or "[]"))
+        except Exception:
+            explicit_item_ids = set()
+        valid_ids = explicit_item_ids or {f"DOC-{i + 1:04d}" for i in range(chunk.doc_start_idx, chunk.doc_end_idx)}
+
+        if job.task_type == "rag_embeddings":
+            # Normalize either doc_outputs or item_outputs into validated 384-dim vectors
+            candidates: list[dict[str, Any]] = []
+            if doc_outputs:
+                candidates = list(doc_outputs)
+            elif item_outputs:
+                for io in item_outputs:
+                    out = (
+                        io.get("payload")
+                        if isinstance(io.get("payload"), dict)
+                        else (io.get("output") if isinstance(io.get("output"), dict) else io)
+                    )
+                    candidates.append(
+                        {
+                            "doc_id": io.get("item_id") or out.get("doc_id"),
+                            "embedding_dim": out.get("embedding_dim", len(out.get("vector") or [])),
+                            "vector_norm": out.get("vector_norm", avg_vector_norm),
+                            "vector_checksum": out.get("vector_checksum") or io.get("output_digest") or "",
+                            "vector": out.get("vector") or [],
+                        }
+                    )
+
+            for item in candidates:
                 doc_id = str(item.get("doc_id", ""))
                 vec = item.get("vector") or []
                 dim = int(item.get("embedding_dim", len(vec)))
-                if doc_id not in valid_doc_ids or dim != 384 or len(vec) != 384:
+                if doc_id not in valid_ids or dim != 384 or len(vec) != 384:
+                    rejected_invalid += 1
                     continue
                 result_key = f"{job.id}:{doc_id}"
-                existing_res = await session.execute(
-                    select(DocumentResult).where(DocumentResult.result_key == result_key)
-                )
-                if existing_res.scalar_one_or_none() is not None:
+                existing_res = (
+                    await session.execute(select(DocumentResult).where(DocumentResult.result_key == result_key))
+                ).scalar_one_or_none()
+                if existing_res is not None:
                     repeated += 1
                     continue
 
-                # Persist actual 384-dim vector to durable approved result store BEFORE crediting!
                 out_path = self._result_store_path(job.id, doc_id)
                 vec_bytes = json.dumps(vec).encode("utf-8")
                 checksum = str(item.get("vector_checksum") or hashlib.sha256(vec_bytes).hexdigest()[:16])
-                out_path.write_text(
-                    json.dumps(
-                        {
-                            "job_id": job.id,
-                            "chunk_id": chunk.id,
-                            "doc_id": doc_id,
-                            "attempt_id": attempt_id,
-                            "site_id": node.site_id,
-                            "node_id": node.node_id,
-                            "embedding_dim": dim,
-                            "vector_norm": float(item.get("vector_norm", avg_vector_norm)),
-                            "vector_checksum": checksum,
-                            "vector": vec,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
+                out_payload = {
+                    "job_id": job.id,
+                    "chunk_id": chunk.id,
+                    "doc_id": doc_id,
+                    "attempt_id": attempt_id,
+                    "site_id": node.site_id,
+                    "node_id": node.node_id,
+                    "embedding_dim": dim,
+                    "vector_norm": float(item.get("vector_norm", avg_vector_norm)),
+                    "vector_checksum": checksum,
+                    "vector": vec,
+                }
+                out_path.write_text(json.dumps(out_payload), encoding="utf-8")
                 try:
                     async with session.begin_nested():
                         session.add(
@@ -1027,73 +1610,154 @@ class ComputeEngine:
                                 storage_path=str(out_path),
                             )
                         )
+                        session.add(
+                            WorkloadOutput(
+                                result_key=result_key,
+                                job_id=job.id,
+                                chunk_id=chunk.id,
+                                item_id=doc_id,
+                                task_type=job.task_type,
+                                executor_version=job.executor_version,
+                                attempt_id=attempt_id,
+                                site_id=node.site_id,
+                                node_id=node.node_id,
+                                output_digest=checksum,
+                                output_json=json.dumps(
+                                    {
+                                        "doc_id": doc_id,
+                                        "embedding_dim": dim,
+                                        "vector_norm": float(item.get("vector_norm", avg_vector_norm)),
+                                        "vector_checksum": checksum,
+                                        "storage_path": str(out_path),
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                                storage_path=str(out_path),
+                            )
+                        )
                         await session.flush()
                     committed_new += 1
                 except IntegrityError:
                     repeated += 1
-        elif fallback_doc_count > 0 and embedding_dim == 384:
-            # Backward-compatible test/legacy path when summary-only completion payload arrives
-            existing_ids = set(json.loads(chunk.committed_doc_ids_json or "[]"))
-            remaining = [
-                f"DOC-{i + 1:04d}"
-                for i in range(chunk.doc_start_idx, chunk.doc_end_idx)
-                if f"DOC-{i + 1:04d}" not in existing_ids
-            ]
-            for doc_id in remaining[:fallback_doc_count]:
-                result_key = f"{job.id}:{doc_id}"
-                ex = (
-                    await session.execute(select(DocumentResult).where(DocumentResult.result_key == result_key))
+
+            doc_rows = list(
+                (await session.execute(select(DocumentResult.doc_id).where(DocumentResult.chunk_id == chunk.id)))
+                .scalars()
+                .all()
+            )
+            chunk.committed_doc_ids_json = json.dumps(sorted(set(doc_rows)))
+            chunk.completed_docs_in_chunk = len(set(doc_rows))
+        else:
+            # All 6 non-embedding typed workload families -> validate EVERY output before crediting!
+            for raw_out in item_outputs:
+                if not isinstance(raw_out, dict):
+                    rejected_invalid += 1
+                    continue
+                iid = str(raw_out.get("item_id", ""))
+                out_obj = (
+                    raw_out.get("payload")
+                    if isinstance(raw_out.get("payload"), dict)
+                    else (raw_out.get("output") if isinstance(raw_out.get("output"), dict) else raw_out)
+                )
+                ok_v, _err = validate_task_output_item(job.task_type, out_obj)
+                if not ok_v or (valid_ids and iid not in valid_ids):
+                    rejected_invalid += 1
+                    continue
+                result_key = f"{job.id}:{iid}"
+                existing_wo = (
+                    await session.execute(select(WorkloadOutput).where(WorkloadOutput.result_key == result_key))
                 ).scalar_one_or_none()
-                if ex is not None:
+                if existing_wo is not None:
                     repeated += 1
                     continue
-                out_path = self._result_store_path(job.id, doc_id)
-                out_path.write_text(
-                    json.dumps(
-                        {
-                            "job_id": job.id,
-                            "chunk_id": chunk.id,
-                            "doc_id": doc_id,
-                            "embedding_dim": embedding_dim,
-                            "vector_norm": avg_vector_norm,
-                            "summary_compat": True,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                session.add(
-                    DocumentResult(
-                        result_key=result_key,
-                        job_id=job.id,
-                        chunk_id=chunk.id,
-                        doc_id=doc_id,
-                        attempt_id=attempt_id,
-                        site_id=node.site_id,
-                        node_id=node.node_id,
-                        embedding_dim=embedding_dim,
-                        vector_norm=avg_vector_norm,
-                        vector_checksum="compat",
-                        storage_path=str(out_path),
-                    )
-                )
-                committed_new += 1
+                out_json = json.dumps(out_obj, ensure_ascii=False, sort_keys=True)
+                digest = str(raw_out.get("output_digest") or hashlib.sha256(out_json.encode("utf-8")).hexdigest()[:16])
+                try:
+                    async with session.begin_nested():
+                        session.add(
+                            WorkloadOutput(
+                                result_key=result_key,
+                                job_id=job.id,
+                                chunk_id=chunk.id,
+                                item_id=iid,
+                                task_type=job.task_type,
+                                executor_version=job.executor_version,
+                                attempt_id=attempt_id,
+                                site_id=node.site_id,
+                                node_id=node.node_id,
+                                output_digest=digest,
+                                output_json=out_json,
+                                storage_path=None,
+                            )
+                        )
+                        await session.flush()
+                    committed_new += 1
+                except IntegrityError:
+                    repeated += 1
 
-        # Refresh chunk's authoritative committed doc ID list from DocumentResult
-        doc_rows = list(
-            (await session.execute(select(DocumentResult.doc_id).where(DocumentResult.chunk_id == chunk.id)))
-            .scalars()
-            .all()
-        )
-        chunk.committed_doc_ids_json = json.dumps(sorted(set(doc_rows)))
-        chunk.completed_docs_in_chunk = len(set(doc_rows))
+            wo_rows = list(
+                (await session.execute(select(WorkloadOutput.item_id).where(WorkloadOutput.chunk_id == chunk.id)))
+                .scalars()
+                .all()
+            )
+            chunk.committed_doc_ids_json = json.dumps(sorted(set(wo_rows)))
+            chunk.completed_docs_in_chunk = len(set(wo_rows))
 
         if committed_new > 0:
-            DOCS_COMMITTED_TOTAL.labels(site_id=node.site_id).inc(committed_new)
+            WORKLOAD_ITEMS_COMMITTED_TOTAL.labels(site_id=node.site_id, task_type=job.task_type).inc(committed_new)
+            if job.task_type == "rag_embeddings":
+                DOCS_COMMITTED_TOTAL.labels(site_id=node.site_id).inc(committed_new)
         if repeated > 0:
             job.repeated_docs_count += repeated
             DOCS_REPEATED_TOTAL.labels(site_id=node.site_id).inc(repeated)
 
-        return committed_new, repeated
+        return committed_new, repeated, rejected_invalid
+
+    async def _finalize_completed_job(self, session: AsyncSession, job: Job, now: datetime) -> None:
+        """Close all remaining open ChunkAttempts, compute canonical result_digest, and update WorkloadDemand."""
+        job.status = "completed"
+        job.completed_at = now
+        job.waiting_reason_code = None
+        job.waiting_reason_he = None
+
+        # Close ANY lingering open attempts (Section 8.4 fix: never leave open attempts on completed jobs!)
+        open_atts = list(
+            (
+                await session.execute(
+                    select(ChunkAttempt).where(
+                        ChunkAttempt.job_id == job.id,
+                        ChunkAttempt.status.in_(["dispatched", "acked", "running"]),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for att in open_atts:
+            att.status = "superseded"
+            att.cancel_reason = "JOB_COMPLETED"
+            att.ended_at = now
+
+        # Compute deterministic result digest across all committed outputs
+        out_rows = list(
+            (
+                await session.execute(
+                    select(WorkloadOutput.item_id, WorkloadOutput.output_digest)
+                    .where(WorkloadOutput.job_id == job.id)
+                    .order_by(WorkloadOutput.item_id.asc())
+                )
+            ).all()
+        )
+        if out_rows:
+            dig_src = "|".join(f"{r[0]}:{r[1]}" for r in out_rows)
+            job.result_digest = hashlib.sha256(dig_src.encode("utf-8")).hexdigest()[:32]
+
+        if job.demand_id:
+            dem = await session.get(WorkloadDemand, job.demand_id)
+            if dem is not None:
+                dem.status = "completed"
+                dem.result_digest = job.result_digest
+                dem.updated_at = now
 
     async def complete_chunk(
         self,
@@ -1108,29 +1772,31 @@ class ComputeEngine:
         processing_time_ms: float,
         attempt_id: str | None = None,
         lease_id: str | None = None,
+        task_type: str | None = None,
+        executor_version: str | None = None,
         model_load_ms: float = 0.0,
         inference_ms: float = 0.0,
         cold_start: bool = False,
         vector_checksum: str | None = None,
         doc_outputs: list[dict[str, Any]] | None = None,
+        item_outputs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Idempotently validate & commit real per-document outputs before crediting chunk/job progress."""
+        """Idempotently validate & commit real per-item outputs before crediting chunk/job progress."""
         chunk = await session.get(Chunk, chunk_id)
         job = await session.get(Job, job_id)
         node = await session.get(Node, node_id)
         if chunk is None or job is None or node is None:
             return {"accepted": False, "reason": "not_found"}
 
-        if embedding_dim != 384:
+        if job.task_type == "rag_embeddings" and embedding_dim != 384:
             return {"accepted": False, "reason": "invalid_embedding_dim"}
 
         # Idempotent handling of duplicate/late results: never double-credit, track repeated work separately
         if chunk.status == "completed":
-            if doc_outputs or docs_processed > 0:
-                job.repeated_docs_count += len(doc_outputs) if doc_outputs else docs_processed
-                DOCS_REPEATED_TOTAL.labels(site_id=node.site_id).inc(
-                    len(doc_outputs) if doc_outputs else docs_processed
-                )
+            dup_cnt = len(doc_outputs or item_outputs or []) or max(0, docs_processed)
+            if dup_cnt > 0:
+                job.repeated_docs_count += dup_cnt
+                DOCS_REPEATED_TOTAL.labels(site_id=node.site_id).inc(dup_cnt)
                 await session.commit()
             return {"accepted": True, "duplicate": True, "reason": "already_committed"}
 
@@ -1155,17 +1821,25 @@ class ComputeEngine:
             return {"accepted": False, "reason": "stale_or_preempted"}
 
         now = utcnow()
-        newly_committed, repeated = await self._commit_document_outputs(
+        newly_committed, repeated, rejected_invalid = await self._commit_workload_outputs(
             session,
             job=job,
             chunk=chunk,
             node=node,
             attempt_id=attempt_id or chunk.current_attempt_id,
             doc_outputs=doc_outputs or [],
-            fallback_doc_count=docs_processed,
+            item_outputs=item_outputs or [],
             embedding_dim=embedding_dim,
             avg_vector_norm=avg_vector_norm,
         )
+
+        # Reject completely empty/unvalidated completion payloads (ZERO summary_compat placeholder credit!)
+        if newly_committed == 0 and repeated == 0 and chunk.completed_docs_in_chunk < chunk.doc_count:
+            return {
+                "accepted": False,
+                "reason": "invalid_or_missing_item_outputs",
+                "rejected_invalid": rejected_invalid,
+            }
 
         # Compute incremental compute energy honestly for this attempt
         elapsed_hours = max(processing_time_ms, 20.0) / 3_600_000.0
@@ -1203,14 +1877,16 @@ class ComputeEngine:
             chunk.status = "completed"
             chunk.completed_at = now
         else:
-            # Partial result — keep chunk pending for remaining uncommitted documents!
+            # Partial result — keep chunk pending for remaining uncommitted items!
             chunk.status = "pending"
             chunk.assigned_node_id = None
+            chunk.input_released_at = None
         chunk.current_attempt_id = None
         chunk.lease_id = None
         chunk.lease_expires_at = None
-        chunk.embedding_dim = embedding_dim
-        chunk.avg_vector_norm = round(avg_vector_norm, 4)
+        chunk.reconcile_until = None
+        chunk.embedding_dim = embedding_dim if job.task_type == "rag_embeddings" else 0
+        chunk.avg_vector_norm = round(avg_vector_norm, 4) if job.task_type == "rag_embeddings" else None
         chunk.processing_time_ms = round(processing_time_ms, 2)
         chunk.energy_wh = round(chunk.energy_wh + chunk_wh, 6)
 
@@ -1221,18 +1897,20 @@ class ComputeEngine:
         node.total_energy_wh = round(node.total_energy_wh + chunk_wh, 6)
         eff_docs = max(1, newly_committed or docs_processed)
         eff_inf_s = max((inference_ms or processing_time_ms) / 1000.0, 0.02)
-        chunk_dps = eff_docs / eff_inf_s
-        node.measured_docs_per_sec = (
-            round(chunk_dps, 2)
-            if node.measured_docs_per_sec is None
-            else round(node.measured_docs_per_sec * 0.6 + chunk_dps * 0.4, 2)
-        )
-        node.efficiency_docs_per_wh = energy_engine.calculate_efficiency_docs_per_wh(
-            node.measured_docs_per_sec, node.load_watts
-        )
+        if job.task_type == "rag_embeddings":
+            chunk_dps = eff_docs / eff_inf_s
+            node.measured_docs_per_sec = (
+                round(chunk_dps, 2)
+                if node.measured_docs_per_sec is None
+                else round(node.measured_docs_per_sec * 0.6 + chunk_dps * 0.4, 2)
+            )
+            node.efficiency_docs_per_wh = energy_engine.calculate_efficiency_docs_per_wh(
+                node.measured_docs_per_sec, node.load_watts
+            )
         if node.status == "processing":
             node.status = "available"
             node.execution_state = "offering" if node.offer_active else "idle"
+            node.operational_state = "compute_ready" if node.offer_active else "temporarily_busy"
             node.cpu_percent = 8.0
             node.estimated_watts = energy_engine.calculate_node_watts(
                 "available", node.idle_watts, node.load_watts, node.sleep_watts, node.cpu_percent
@@ -1240,16 +1918,23 @@ class ComputeEngine:
             node.temperature_c = 37.0
         node.updated_at = now
 
-        # Recompute authoritative job progress directly from unique DocumentResult rows (zero double-counting!)
-        unique_docs = int(
-            (
-                await session.execute(select(func.count(DocumentResult.id)).where(DocumentResult.job_id == job_id))
-            ).scalar_one()
-        )
+        # Recompute authoritative job progress directly from unique persisted outputs (zero double-counting!)
+        if job.task_type == "rag_embeddings":
+            unique_items = int(
+                (
+                    await session.execute(select(func.count(DocumentResult.id)).where(DocumentResult.job_id == job_id))
+                ).scalar_one()
+            )
+        else:
+            unique_items = int(
+                (
+                    await session.execute(select(func.count(WorkloadOutput.id)).where(WorkloadOutput.job_id == job_id))
+                ).scalar_one()
+            )
         all_chunks = list((await session.execute(select(Chunk).where(Chunk.job_id == job_id))).scalars().all())
         completed_chunks_count = sum(1 for c in all_chunks if c.status == "completed")
         job.completed_chunks = completed_chunks_count
-        job.completed_docs = min(job.total_docs, unique_docs)
+        job.completed_docs = min(job.total_docs, unique_items)
 
         # Honest job energy accounting from ALL attempts (including retried/failed attempts, NO artificial 1.15x floor!)
         attempts_res = await session.execute(select(ChunkAttempt).where(ChunkAttempt.job_id == job_id))
@@ -1263,14 +1948,12 @@ class ComputeEngine:
         job.throughput_docs_per_sec = round(job.completed_docs / elapsed_sec, 2)
 
         policy = await policy_engine.get_state(session)
-        # Matched single-donor unmanaged comparison using actual measured/profile throughput & load wattage (no 2.6x or 1.15x fudge!)
         ref_dps = node.measured_docs_per_sec or node.estimated_docs_per_sec or 8.0
         unmanaged_duration_sec = job.completed_docs / max(ref_dps, 1.0)
         unmanaged_wh = round(node.load_watts * (unmanaged_duration_sec / 3600.0), 5)
 
         job.energy_consumed_wh = round(total_attempts_wh if total_attempts_wh > 0 else inc_wh, 5)
         job.baseline_energy_wh = unmanaged_wh
-        # Allow honest negative energy_saved_wh if distributed overhead exceeded single-node baseline!
         job.energy_saved_wh = round(job.baseline_energy_wh - job.energy_consumed_wh, 5)
         job.cost_ils = round((job.energy_consumed_wh / 1000.0) * policy.tariff_ils_per_kwh, 5)
         job.savings_ils = round((job.energy_saved_wh / 1000.0) * policy.tariff_ils_per_kwh, 5)
@@ -1279,10 +1962,7 @@ class ComputeEngine:
             job.completed_chunks >= job.total_chunks and job.total_chunks > 0 and job.completed_docs >= job.total_docs
         )
         if job_finished:
-            job.status = "completed"
-            job.completed_at = now
-            job.waiting_reason_code = None
-            job.waiting_reason_he = None
+            await self._finalize_completed_job(session, job, now)
 
         await session.commit()
         await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
@@ -1297,6 +1977,7 @@ class ComputeEngine:
             "accepted": True,
             "newly_committed": newly_committed,
             "repeated": repeated,
+            "rejected_invalid": rejected_invalid,
             "job_completed": job_finished,
         }
 
@@ -1307,7 +1988,7 @@ class ComputeEngine:
         *,
         reason_code: str = "LOCAL_USER_RECLAIM",
     ) -> dict[str, Any]:
-        """Sub-second preemption & offer revocation when a user returns or triggers local reclaim."""
+        """Sub-second preemption & offer revocation with unified cooldown and gateway-safe partial reconciliation."""
         t0 = time.monotonic()
         node = await session.get(Node, node_id)
         if node is None:
@@ -1332,7 +2013,8 @@ class ComputeEngine:
         node.status = "user_active"
         node.presence_state = "active"
         node.execution_state = "cooldown"
-        node.cooldown_until = now + timedelta(seconds=120)
+        node.operational_state = "temporarily_busy"
+        node.cooldown_until = now + timedelta(seconds=settings.reclaim_cooldown_sec)
         node.active_chunk_id = None
         node.active_job_id = None
         node.cpu_percent = 28.0
@@ -1346,26 +2028,36 @@ class ComputeEngine:
         node.updated_at = now
 
         requeued = False
+        reconciling = False
         if preempted_chunk_id:
             self._preempt_started_mono[preempted_chunk_id] = t0
             chunk = await session.get(Chunk, preempted_chunk_id)
             if chunk and chunk.status == "assigned":
                 preempted_attempt_id = chunk.current_attempt_id
-                if preempted_attempt_id:
-                    att = await session.get(ChunkAttempt, preempted_attempt_id)
-                    if att:
-                        att.status = "cancelled"
-                        att.cancel_reason = reason_code
-                        att.end_to_end_stop_ms = round((time.monotonic() - t0) * 1000.0, 2)
-                        att.ended_at = now
-                chunk.status = "pending"
-                chunk.assigned_node_id = None
-                chunk.current_attempt_id = None
-                chunk.lease_id = None
-                chunk.lease_expires_at = None
-                chunk.assigned_at = None
-                chunk.preemption_latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-                requeued = True
+                if settings.is_gateway_topology and ws_hub.is_gateway_connected(node.site_id):
+                    # Brief reconciliation grace window so worker's partial completed items commit BEFORE redispatch!
+                    chunk.status = "reconciling"
+                    chunk.reconcile_until = now + timedelta(seconds=settings.partial_reconcile_grace_sec)
+                    chunk.preemption_latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    reconciling = True
+                    requeued = True
+                else:
+                    if preempted_attempt_id:
+                        att = await session.get(ChunkAttempt, preempted_attempt_id)
+                        if att:
+                            att.status = "cancelled"
+                            att.cancel_reason = reason_code
+                            att.end_to_end_stop_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                            att.ended_at = now
+                    chunk.status = "pending"
+                    chunk.assigned_node_id = None
+                    chunk.current_attempt_id = None
+                    chunk.lease_id = None
+                    chunk.lease_expires_at = None
+                    chunk.input_released_at = None
+                    chunk.assigned_at = None
+                    chunk.preemption_latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    requeued = True
 
             if preempted_job_id:
                 job = await session.get(Job, preempted_job_id)
@@ -1398,7 +2090,7 @@ class ComputeEngine:
         await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
 
         controller_latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-        if requeued:
+        if requeued and not reconciling:
             await self.dispatch_pending_chunks(session)
 
         if preempted_job_id:
@@ -1414,6 +2106,7 @@ class ComputeEngine:
                 "job_id": preempted_job_id,
                 "chunk_id": preempted_chunk_id,
                 "requeued": requeued,
+                "reconciling": reconciling,
                 "reason_code": reason_code,
                 "controller_latency_ms": controller_latency_ms,
             },
@@ -1425,7 +2118,9 @@ class ComputeEngine:
             "status": "user_active",
             "preempted_chunk_id": preempted_chunk_id,
             "requeued": requeued,
+            "reconciling": reconciling,
             "reason_code": reason_code,
+            "cooldown_sec": settings.reclaim_cooldown_sec,
             "preemption_latency_ms": controller_latency_ms,
         }
 
@@ -1439,11 +2134,14 @@ class ComputeEngine:
         preemption_latency_ms: float,
         docs_completed_before_preempt: int = 0,
         attempt_id: str | None = None,
+        task_type: str | None = None,
+        executor_version: str | None = None,
         reason: str = "LOCAL_STOP",
         model_load_ms: float = 0.0,
         inference_ms: float = 0.0,
         cold_start: bool = False,
         doc_outputs: list[dict[str, Any]] | None = None,
+        item_outputs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Commit partial completed micro-batches AND record worker-local vs end-to-end stop timing separately.
 
@@ -1452,6 +2150,7 @@ class ComputeEngine:
         t0 = self._preempt_started_mono.pop(chunk_id, None)
         e2e_ms = round((time.monotonic() - t0) * 1000.0, 2) if t0 is not None else round(preemption_latency_ms, 2)
         worker_ms = round(max(0.5, preemption_latency_ms), 2)
+        now = utcnow()
 
         STOP_LATENCY_MS.labels(scope="worker_local").observe(worker_ms)
         STOP_LATENCY_MS.labels(scope="end_to_end").observe(e2e_ms)
@@ -1461,27 +2160,38 @@ class ComputeEngine:
         node = await session.get(Node, node_id)
 
         committed_partial = 0
-        if chunk and job and node and (doc_outputs or docs_completed_before_preempt > 0):
-            committed_partial, _ = await self._commit_document_outputs(
+        if chunk and job and node and (doc_outputs or item_outputs):
+            committed_partial, _, _ = await self._commit_workload_outputs(
                 session,
                 job=job,
                 chunk=chunk,
                 node=node,
                 attempt_id=attempt_id,
                 doc_outputs=doc_outputs or [],
-                fallback_doc_count=docs_completed_before_preempt,
+                item_outputs=item_outputs or [],
                 embedding_dim=384,
                 avg_vector_norm=1.0,
             )
-            unique_docs = int(
-                (
-                    await session.execute(select(func.count(DocumentResult.id)).where(DocumentResult.job_id == job_id))
-                ).scalar_one()
-            )
-            job.completed_docs = min(job.total_docs, unique_docs)
+            if job.task_type == "rag_embeddings":
+                unique_items = int(
+                    (
+                        await session.execute(
+                            select(func.count(DocumentResult.id)).where(DocumentResult.job_id == job_id)
+                        )
+                    ).scalar_one()
+                )
+            else:
+                unique_items = int(
+                    (
+                        await session.execute(
+                            select(func.count(WorkloadOutput.id)).where(WorkloadOutput.job_id == job_id)
+                        )
+                    ).scalar_one()
+                )
+            job.completed_docs = min(job.total_docs, unique_items)
 
         # Record per-attempt timing without clobbering earlier preemption event latencies
-        att = await session.get(ChunkAttempt, attempt_id or "")
+        att = await session.get(ChunkAttempt, attempt_id or (chunk.current_attempt_id if chunk else "") or "")
         if att:
             att.status = "partial" if committed_partial > 0 else "cancelled"
             att.docs_committed = max(att.docs_committed, committed_partial)
@@ -1491,19 +2201,27 @@ class ComputeEngine:
             att.inference_ms = round(inference_ms, 2)
             att.cold_start = cold_start
             att.cancel_reason = reason
-            att.ended_at = att.ended_at or utcnow()
+            att.ended_at = att.ended_at or now
 
+        job_finished = False
         if chunk:
-            # Preserve first valid user-return latency instead of overwriting with later cold-start failure
             if chunk.preemption_latency_ms is None or reason in {"USER_RETURNED", "LOCAL_USER_RECLAIM"}:
                 chunk.preemption_latency_ms = worker_ms
-            # If the agent stopped locally (e.g. offline reclaim) and chunk is still assigned to it, requeue remaining docs!
-            if chunk.status == "assigned" and chunk.assigned_node_id == node_id:
-                chunk.status = "pending"
-                chunk.assigned_node_id = None
+            # Reconcile chunk after partial commit: mark completed if all items done, else requeue remaining!
+            if chunk.status in {"assigned", "reconciling"} and (
+                chunk.assigned_node_id == node_id or chunk.status == "reconciling"
+            ):
+                if chunk.completed_docs_in_chunk >= chunk.doc_count:
+                    chunk.status = "completed"
+                    chunk.completed_at = now
+                else:
+                    chunk.status = "pending"
+                    chunk.assigned_node_id = None
+                    chunk.input_released_at = None
                 chunk.current_attempt_id = None
                 chunk.lease_id = None
                 chunk.lease_expires_at = None
+                chunk.reconcile_until = None
                 if node and node.active_chunk_id == chunk_id:
                     node.active_chunk_id = None
                     node.active_job_id = None
@@ -1511,25 +2229,39 @@ class ComputeEngine:
                     node.status = "user_active"
                     node.presence_state = "active"
                     node.execution_state = "cooldown"
+                    node.operational_state = "temporarily_busy"
                     node.offer_active = False
                     node.offered_cpu_cores = 0.0
                     node.offered_ram_gb = 0.0
-                    node.cooldown_until = utcnow() + timedelta(seconds=120)
+                    node.cooldown_until = now + timedelta(seconds=settings.reclaim_cooldown_sec)
 
         if job:
+            all_chunks = list((await session.execute(select(Chunk).where(Chunk.job_id == job_id))).scalars().all())
+            job.completed_chunks = sum(1 for c in all_chunks if c.status == "completed")
             if job.last_preemption_ms is None or reason in {"USER_RETURNED", "LOCAL_USER_RECLAIM"}:
                 job.last_preemption_ms = worker_ms
+            if (
+                job.completed_chunks >= job.total_chunks
+                and job.total_chunks > 0
+                and job.completed_docs >= job.total_docs
+            ):
+                job_finished = True
+                await self._finalize_completed_job(session, job, now)
             await session.commit()
             await ws_hub.broadcast_dashboard("job_updated", serialize_job(job))
         else:
             await session.commit()
 
-        await self.dispatch_pending_chunks(session)
+        if job_finished and job:
+            await self._emit_orchestrator_event("JOB_COMPLETED", {"job_id": job.id})
+        else:
+            await self.dispatch_pending_chunks(session)
         return {
             "ok": True,
             "worker_stop_latency_ms": worker_ms,
             "end_to_end_stop_ms": e2e_ms,
             "committed_partial_docs": committed_partial,
+            "job_completed": job_finished,
             "reason": reason,
         }
 
@@ -1641,9 +2373,15 @@ class ComputeEngine:
         return {"ok": True, "node_id": node_id, "site_id": node.site_id, "status": "offline", "requeued": requeued}
 
     async def handle_site_disconnected(
-        self, session: AsyncSession, site_id: str, *, reason: str = "ניתוק שער אתר"
+        self,
+        session: AsyncSession,
+        site_id: str,
+        *,
+        reason: str = "ניתוק שער אתר",
+        lab_partition: bool = False,
+        partition_ttl_sec: float = 120.0,
     ) -> dict[str, Any]:
-        """Handle site outage cleanly: count outage once, revoke site offers, requeue across ALL affected jobs."""
+        """Handle site outage or sustained lab partition: count outage once, revoke site offers, requeue ALL jobs."""
         site = await session.get(Site, site_id)
         if site is None:
             return {"ok": False, "error": "site_not_found"}
@@ -1654,6 +2392,11 @@ class ComputeEngine:
         site.status = "disconnected"
         if was_connected:
             site.outage_count += 1  # Count site outage ONCE!
+        if lab_partition:
+            eff_ttl = max(5.0, min(float(settings.lab_partition_max_sec), float(partition_ttl_sec)))
+            site.lab_partitioned = True
+            site.lab_partition_until = now + timedelta(seconds=eff_ttl)
+            site.lab_partition_reason = reason
         site.updated_at = now
         SITE_GATEWAY_UP.labels(site_id=site_id).set(0)
 
@@ -1674,6 +2417,7 @@ class ComputeEngine:
             n.connection_state = "offline"
             n.status = "offline"
             n.power_state = "unknown"
+            n.operational_state = "protected" if (n.policy_group == "protected" or n.is_critical) else "unknown"
             n.offer_active = False
             n.offer_id = None
             n.offered_cpu_cores = 0.0
@@ -1687,7 +2431,9 @@ class ComputeEngine:
         requeued_chunks = 0
         if site_node_ids:
             ch_res = await session.execute(
-                select(Chunk).where(Chunk.assigned_node_id.in_(site_node_ids), Chunk.status == "assigned")
+                select(Chunk).where(
+                    Chunk.assigned_node_id.in_(site_node_ids), Chunk.status.in_(["assigned", "reconciling"])
+                )
             )
             for c in ch_res.scalars().all():
                 if c.current_attempt_id:
@@ -1701,6 +2447,8 @@ class ComputeEngine:
                 c.current_attempt_id = None
                 c.lease_id = None
                 c.lease_expires_at = None
+                c.reconcile_until = None
+                c.input_released_at = None
                 c.assigned_at = None
                 requeued_chunks += 1
                 affected_jobs.add(c.job_id)
@@ -1711,6 +2459,25 @@ class ComputeEngine:
                 job.disruptions_handled += 1
 
         await session.commit()
+
+        if lab_partition and ws_hub.is_gateway_connected(site_id):
+            await ws_hub.send_gateway_frame(
+                site_id,
+                {
+                    "protocol_version": "2.0",
+                    "type": "LAB_PARTITION",
+                    "site_id": site_id,
+                    "priority": "high",
+                    "timestamp_utc": now.isoformat(),
+                    "payload": {
+                        "command": "LAB_PARTITION",
+                        "active": True,
+                        "ttl_sec": max(5.0, min(float(settings.lab_partition_max_sec), float(partition_ttl_sec))),
+                        "reason": reason,
+                    },
+                },
+            )
+
         await ws_hub.broadcast_dashboard("site_updated", serialize_site(site))
         for n in site_nodes:
             await ws_hub.broadcast_dashboard("node_updated", serialize_node(n))
@@ -1728,12 +2495,14 @@ class ComputeEngine:
                 "site_id": site_id,
                 "requeued_chunks": requeued_chunks,
                 "affected_jobs": sorted(affected_jobs),
+                "lab_partition": lab_partition,
                 "reason": reason,
             },
         )
         return {
             "ok": True,
             "site_id": site_id,
+            "lab_partitioned": site.lab_partitioned,
             "requeued_chunks": requeued_chunks,
             "affected_jobs": sorted(affected_jobs),
         }
@@ -1743,18 +2512,42 @@ class ComputeEngine:
         now = utcnow()
         hb_cutoff = now - timedelta(seconds=settings.heartbeat_timeout_sec)
 
-        # 1. Site gateway timeout check (gateway mode)
+        # 1. Site gateway timeout & safety lab-partition auto-expiry check
         if settings.is_gateway_topology:
             gw_cutoff = now - timedelta(seconds=settings.gateway_timeout_sec)
             sites_res = await session.execute(select(Site))
             for site in sites_res.scalars().all():
+                if site.lab_partitioned and site.lab_partition_until:
+                    p_until = _ensure_utc(site.lab_partition_until)
+                    if p_until and now >= p_until:
+                        site.lab_partitioned = False
+                        site.lab_partition_until = None
+                        site.lab_partition_reason = None
+                        if ws_hub.is_gateway_connected(site.site_id):
+                            await ws_hub.send_gateway_frame(
+                                site.site_id,
+                                {
+                                    "protocol_version": "2.0",
+                                    "type": "LAB_PARTITION",
+                                    "site_id": site.site_id,
+                                    "priority": "high",
+                                    "timestamp_utc": now.isoformat(),
+                                    "payload": {"command": "LAB_PARTITION", "active": False},
+                                },
+                            )
                 seen = _ensure_utc(site.gateway_last_seen_at)
                 if seen is not None:
                     SITE_FRESHNESS_SECONDS.labels(site_id=site.site_id).set(max(0.0, (now - seen).total_seconds()))
-                SITE_GATEWAY_UP.labels(site_id=site.site_id).set(1 if site.gateway_connected else 0)
-                if site.gateway_connected and (
-                    (not ws_hub.is_gateway_connected(site.site_id) and seen and seen < gw_cutoff)
-                    or (seen and seen < gw_cutoff)
+                SITE_GATEWAY_UP.labels(site_id=site.site_id).set(
+                    1 if (site.gateway_connected and not site.lab_partitioned) else 0
+                )
+                if (
+                    site.gateway_connected
+                    and not site.lab_partitioned
+                    and (
+                        (not ws_hub.is_gateway_connected(site.site_id) and seen and seen < gw_cutoff)
+                        or (seen and seen < gw_cutoff)
+                    )
                 ):
                     await self.handle_site_disconnected(session, site.site_id, reason="פג תוקף אות החיים של שער האתר")
 
@@ -1790,8 +2583,27 @@ class ComputeEngine:
                         ofr.status = "expired"
                 node.offer_id = None
 
-        # 4. Expired assignment ACKs & leases
+        # 4. Expired assignment ACKs, leases & partial-preemption reconcile grace windows
         requeue_needed = False
+        rec_res = await session.execute(select(Chunk).where(Chunk.status == "reconciling"))
+        for rch in rec_res.scalars().all():
+            rec_until = _ensure_utc(rch.reconcile_until)
+            if rec_until is None or now >= rec_until:
+                if rch.current_attempt_id:
+                    att = await session.get(ChunkAttempt, rch.current_attempt_id)
+                    if att and att.status in {"dispatched", "acked", "running"}:
+                        att.status = "cancelled"
+                        att.cancel_reason = "PREEMPT_RECONCILE_TIMEOUT"
+                        att.ended_at = now
+                rch.status = "pending"
+                rch.assigned_node_id = None
+                rch.current_attempt_id = None
+                rch.lease_id = None
+                rch.lease_expires_at = None
+                rch.reconcile_until = None
+                rch.input_released_at = None
+                requeue_needed = True
+
         att_res = await session.execute(select(ChunkAttempt).where(ChunkAttempt.status.in_(["dispatched", "acked"])))
         for att in att_res.scalars().all():
             ack_dead = _ensure_utc(att.ack_deadline_at)
@@ -1809,6 +2621,7 @@ class ComputeEngine:
                     ch.current_attempt_id = None
                     ch.lease_id = None
                     ch.lease_expires_at = None
+                    ch.input_released_at = None
                     requeue_needed = True
                 nd = await session.get(Node, att.node_id)
                 if nd and nd.active_chunk_id == att.chunk_id:
@@ -1818,6 +2631,22 @@ class ComputeEngine:
                         nd.status = "available"
                     if nd.execution_state == "executing":
                         nd.execution_state = "idle"
+
+        # 5. Expire timed-out agent-confirmed LabCommandRequest rows
+        lab_reqs = list(
+            (
+                await session.execute(
+                    select(LabCommandRequest).where(LabCommandRequest.status.in_(["requested", "accepted"]))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for lr in lab_reqs:
+            exp_lr = _ensure_utc(lr.expires_at)
+            if exp_lr is not None and now >= exp_lr:
+                lr.status = "timed_out"
+                lr.updated_at = now
 
         await session.commit()
         if requeue_needed:
@@ -1996,8 +2825,15 @@ class ComputeEngine:
         for job in jobs:
             job.status = "cancelled"
             job.completed_at = now
+            if job.demand_id:
+                dem = await session.get(WorkloadDemand, job.demand_id)
+                if dem and dem.status not in {"completed", "delivered", "acknowledged"}:
+                    dem.status = "cancelled"
+                    dem.updated_at = now
 
-        chunks_res = await session.execute(select(Chunk).where(Chunk.status.in_(["pending", "assigned"])))
+        chunks_res = await session.execute(
+            select(Chunk).where(Chunk.status.in_(["pending", "assigned", "reconciling"]))
+        )
         for chunk in chunks_res.scalars().all():
             if chunk.current_attempt_id:
                 att = await session.get(ChunkAttempt, chunk.current_attempt_id)
@@ -2090,10 +2926,46 @@ class ComputeEngine:
         await ws_hub.clear_pending_commands()
         await outbox_dispatcher.drop_pending_for_reset(session)
 
+        # Clear any active lab partitions and stale health checks; mark prior open incidents superseded on reset
+        now = utcnow()
+        for site in (await session.execute(select(Site))).scalars().all():
+            if site.lab_partitioned:
+                site.lab_partitioned = False
+                site.lab_partition_until = None
+                site.lab_partition_reason = None
+                if ws_hub.is_gateway_connected(site.site_id):
+                    await ws_hub.send_gateway_frame(
+                        site.site_id,
+                        {
+                            "protocol_version": "2.0",
+                            "type": "LAB_PARTITION",
+                            "site_id": site.site_id,
+                            "priority": "high",
+                            "timestamp_utc": now.isoformat(),
+                            "payload": {"command": "LAB_PARTITION", "active": False},
+                        },
+                    )
+        for inc in (
+            (
+                await session.execute(
+                    select(MaintenanceIncident).where(
+                        MaintenanceIncident.status.in_(["open", "acknowledged", "retesting"])
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        ):
+            inc.status = "resolved"
+            inc.resolved_at = now
+            inc.resolution_note_he = "אופס לבסיס המעבדה — התקלות יאומתו מחדש מדוחות הסוכנים."
+        for chk in (await session.execute(select(NodeHealthCheck))).scalars().all():
+            await session.delete(chk)
+
         policy.max_cluster_power_watts = None
         policy.lab_epoch += 1
         self.lab_epoch = policy.lab_epoch
-        policy.updated_at = utcnow()
+        policy.updated_at = now
         await session.commit()
 
         nodes = await self.seed_lab_nodes(session, force_reset=True)

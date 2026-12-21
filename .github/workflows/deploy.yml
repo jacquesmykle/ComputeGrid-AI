@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   build-and-push:
-    name: Build & Push GHCR Images (Backend, Agent, Gateway)
+    name: Build & Push GHCR Images (Frozen Live Static + 5 Services)
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
@@ -36,6 +36,11 @@ jobs:
     outputs:
       target_sha: ${{ steps.meta.outputs.target_sha }}
       ghcr_owner: ${{ steps.meta.outputs.ghcr_owner }}
+      backend_digest: ${{ steps.push_backend.outputs.digest }}
+      agent_digest: ${{ steps.push_agent.outputs.digest }}
+      gateway_digest: ${{ steps.push_gateway.outputs.digest }}
+      server_agent_digest: ${{ steps.push_server_agent.outputs.digest }}
+      source_app_digest: ${{ steps.push_source_app.outputs.digest }}
     steps:
       - name: Compute deploy metadata
         id: meta
@@ -49,21 +54,19 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.meta.outputs.target_sha }}
+          fetch-depth: 0
 
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Build production Hebrew RTL frontend into backend/static
-        working-directory: frontend
-        env:
-          VITE_API_URL: /api
+      - name: Enforce Frozen Frontend Guard before build
         run: |
-          npm ci
-          npm run build
+          python3 - <<'PY'
+          import json, subprocess
+          manifest = json.load(open("config/frozen_static_manifest.json", encoding="utf-8"))
+          fe = subprocess.check_output(["git", "rev-parse", "HEAD:frontend"], text=True).strip()
+          st = subprocess.check_output(["git", "rev-parse", "HEAD:backend/static"], text=True).strip()
+          assert fe == manifest["tree_frontend"], f"frontend/ modified: {fe}"
+          assert st == manifest["tree_backend_static"], f"backend/static/ modified: {st}"
+          print("OK: Frozen Git trees verified; Vite rebuild skipped by design.")
+          PY
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -75,7 +78,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push backend image (FastAPI + static SPA)
+      - name: Stage exact unchanged live backend/static from pinned baseline image (48/48 SHA-256 verified)
+        run: |
+          PINNED=$(python3 -c 'import json; print(json.load(open("config/frozen_static_manifest.json"))["pinned_live_backend_image"])')
+          docker pull "${PINNED}"
+          CID=$(docker create "${PINNED}")
+          rm -rf backend/static
+          docker cp "${CID}:/app/backend/static" backend/static
+          docker rm "${CID}" >/dev/null
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          manifest = json.load(open("config/frozen_static_manifest.json", encoding="utf-8"))
+          expected = manifest["live_static_files"]
+          actual = {}
+          for p in sorted(Path("backend/static").rglob("*")):
+              if p.is_file():
+                  actual[p.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+          assert actual == expected, f"Frozen static mismatch! expected={len(expected)} actual={len(actual)}"
+          print(f"OK: Verified {len(actual)}/48 byte-identical live static files.")
+          PY
+
+      - name: Build and push backend image (FastAPI + verified frozen static SPA)
+        id: push_backend
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -87,7 +112,8 @@ jobs:
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
 
-      - name: Build and push endpoint agent image (ONNX worker)
+      - name: Build and push endpoint agent image (multi-workload + ONNX)
+        id: push_agent
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -100,6 +126,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=agent
 
       - name: Build and push site gateway image
+        id: push_gateway
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -111,8 +138,34 @@ jobs:
           cache-from: type=gha,scope=gateway
           cache-to: type=gha,mode=max,scope=gateway
 
+      - name: Build and push server-agent image
+        id: push_server_agent
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.server-agent
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.ghcr_owner }}/computegrid-server-agent:latest
+            ghcr.io/${{ steps.meta.outputs.ghcr_owner }}/computegrid-server-agent:${{ steps.meta.outputs.target_sha }}
+          cache-from: type=gha,scope=server-agent
+          cache-to: type=gha,mode=max,scope=server-agent
+
+      - name: Build and push isolated source-app image
+        id: push_source_app
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.source-app
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.ghcr_owner }}/computegrid-source-app:latest
+            ghcr.io/${{ steps.meta.outputs.ghcr_owner }}/computegrid-source-app:${{ steps.meta.outputs.target_sha }}
+          cache-from: type=gha,scope=source-app
+          cache-to: type=gha,mode=max,scope=source-app
+
   deploy:
-    name: Deploy to ESXi Three-VM Cluster (Master + Site A + Site B)
+    name: Deploy to ESXi Three-VM Cluster (Master + Site A 10-PC + Site B 10-PC)
     needs: build-and-push
     runs-on: [self-hosted, linux]
     permissions:
@@ -145,7 +198,7 @@ jobs:
 
           # Always preserve existing Caddy certs & SQLite/PG DB volumes (never prune volumes!)
           if [ "${EFFECTIVE_MODE}" = "master_two_site" ]; then
-            IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml pull backend proxy postgres redis prometheus
+            IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml pull backend proxy postgres redis prometheus source-app server-agent
             IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml up -d --remove-orphans
             IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml up -d --force-recreate --no-deps proxy
           else
@@ -173,16 +226,50 @@ jobs:
 
           if [ "${EFFECTIVE_MODE}" = "master_two_site" ]; then
             docker exec cg-backend python -m backend.app.migrations.cli upgrade
+            # Verify live static assets in cg-backend match frozen 48-file SHA-256 manifest!
+            docker exec cg-backend python - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          manifest = json.load(open("/app/config/frozen_static_manifest.json", encoding="utf-8"))
+          expected = manifest["live_static_files"]
+          actual = {}
+          for p in sorted(Path("/app/backend/static").rglob("*")):
+              if p.is_file():
+                  rel = "backend/static/" + p.relative_to("/app/backend/static").as_posix()
+                  actual[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+          assert actual == expected, f"Live frozen static mismatch! expected={len(expected)} actual={len(actual)}"
+          print(f"OK: Live cg-backend static verified ({len(actual)}/48 byte-identical).")
+          PY
+            for svc_url in "http://127.0.0.1:8201/healthz" "http://127.0.0.1:8202/healthz"; do
+              SVC_OK=0
+              for k in $(seq 1 20); do
+                if curl -fsS "${svc_url}" >/dev/null 2>&1; then
+                  echo "Verified ${svc_url}"
+                  SVC_OK=1
+                  break
+                fi
+                sleep 2
+              done
+              if [ "${SVC_OK}" -ne 1 ]; then
+                echo "Master helper service ${svc_url} failed healthz!" >&2
+                exit 1
+              fi
+            done
           fi
 
-          # Roll out Site A and Site B VMs automatically when two-site mode & deploy key are configured
+          # Roll out Site A (10 PCs) and Site B (10 PCs) automatically when targets file & key exist
           DEPLOY_KEY="/home/computegrid/.ssh/site_deploy_ed25519"
           TARGETS_FILE="/home/computegrid/ComputeGrid/.site_deploy_targets"
           if [ "${EFFECTIVE_MODE}" = "master_two_site" ] && [ -f "${DEPLOY_KEY}" ] && [ -f "${TARGETS_FILE}" ]; then
+            TARGET_COUNT=$(grep -Ev '^\s*(#|$)' "${TARGETS_FILE}" | wc -l)
+            if [ "${TARGET_COUNT}" -ne 2 ]; then
+              echo "ERROR: Expected exactly 2 distinct site targets in ${TARGETS_FILE}, found ${TARGET_COUNT}" >&2
+              exit 1
+            fi
             while read -r SITE_HOST SITE_PROFILE SITE_ENV SITE_PORT; do
               [ -z "${SITE_HOST}" ] && continue
               case "${SITE_HOST}" in \#*) continue ;; esac
-              echo "Deploying ${SITE_PROFILE} to ${SITE_HOST} (${TARGET_SHA})..."
+              echo "Deploying ${SITE_PROFILE} (10 endpoints + gateway) to ${SITE_HOST} (${TARGET_SHA})..."
               printf '%s\n' "${GHCR_TOKEN}" | ssh -i "${DEPLOY_KEY}" -o BatchMode=yes -o StrictHostKeyChecking=accept-new "computegrid@${SITE_HOST}" \
                 "set -euo pipefail; \
                  docker login ghcr.io -u '${GHCR_USER}' --password-stdin; \
@@ -192,13 +279,14 @@ jobs:
                  IMAGE_TAG='${TARGET_SHA}' GHCR_OWNER='${GHCR_OWNER}' docker compose --env-file '${SITE_ENV}' -f docker-compose.site.yml --profile '${SITE_PROFILE}' pull; \
                  IMAGE_TAG='${TARGET_SHA}' GHCR_OWNER='${GHCR_OWNER}' docker compose --env-file '${SITE_ENV}' -f docker-compose.site.yml --profile '${SITE_PROFILE}' up -d --remove-orphans; \
                  docker image prune -f; \
-                 for j in \$(seq 1 20); do \
+                 for j in \$(seq 1 25); do \
                    if curl -fsS http://127.0.0.1:${SITE_PORT}/readyz >/dev/null 2>&1; then \
-                     echo '${SITE_PROFILE} gateway readyz passed!'; \
-                     exit 0; \
+                     RUNNING_EP=\$(docker ps --filter 'name=cg-ws-' --filter 'status=running' -q | wc -l); \
+                     echo \"${SITE_PROFILE} gateway readyz passed! Running endpoints: \${RUNNING_EP}/10\"; \
+                     if [ \"\${RUNNING_EP}\" -ge 10 ]; then exit 0; fi; \
                    fi; \
                    sleep 2; \
                  done; \
-                 echo '${SITE_PROFILE} gateway failed readyz check' >&2; exit 1"
+                 echo '${SITE_PROFILE} gateway or 10 endpoints failed readiness check' >&2; exit 1"
             done < "${TARGETS_FILE}"
           fi

@@ -34,6 +34,8 @@ INCLUDE_ROOT_FILES = [
     "Dockerfile.agent",
     "Dockerfile.backend",
     "Dockerfile.gateway",
+    "Dockerfile.server-agent",
+    "Dockerfile.source-app",
     "README.md",
     "docker-compose.yml",
     "docker-compose.prod.yml",
@@ -47,6 +49,8 @@ INCLUDE_DIRS = [
     "backend",
     "endpoint_agent",
     "site_gateway",
+    "server_agent",
+    "source_app",
     "config",
     "data",
     "monitoring",
@@ -65,6 +69,9 @@ EXCLUDE_DIR_NAMES = {
     "certs",
     "backups",
     ".cg_local_ipc",
+    "agent_state",
+    "source_state",
+    "server_agent_state",
     "logs",
 }
 

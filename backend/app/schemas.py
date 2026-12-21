@@ -62,6 +62,8 @@ class SiteOut(BaseModel):
     status: str
     outage_count: int
     reconnect_count: int
+    lab_partitioned: bool = False
+    gateway_metrics: dict[str, Any] | None = None
     updated_at: datetime
 
 
@@ -108,10 +110,16 @@ class NodeRegisterRequest(BaseModel):
     is_critical: bool | None = None
     policy_group: str | None = None
     hardware_class: str | None = None
+    performance_tier: str | None = None
+    initial_cohort: str | None = None
+    data_clearance: str | None = None
+    supported_executors: list[str] | None = None
     protection_reason: str | None = None
     policy_version: str | None = None
     initial_state: NodeStatus | None = None
     power_mode_simulated: bool = True
+    directory_context: dict[str, Any] | None = None
+    lab_epoch: int | None = None
 
 
 class NodeHeartbeatRequest(BaseModel):
@@ -122,10 +130,15 @@ class NodeHeartbeatRequest(BaseModel):
     site_id: str | None = None
     boot_session_id: str | None = None
     seq: int | None = None
+    lab_epoch: int | None = None
     policy_version: str | None = None
     policy_group: str | None = None
     protection_reason: str | None = None
     hardware_class: str | None = None
+    performance_tier: str | None = None
+    initial_cohort: str | None = None
+    operational_state: str | None = None
+    energy_saving_substate: str | None = None
     presence_state: str | None = None
     connection_state: str | None = None
     power_state: str | None = None
@@ -135,6 +148,14 @@ class NodeHeartbeatRequest(BaseModel):
     verified_gpu_count: int | None = None
     modeled_gpu_label: str | None = None
     telemetry_source: str | None = None
+    data_clearance: str | None = None
+    scratch_free_gb: float | None = None
+    network_speed_mbps: float | None = None
+    supported_executors: list[str] | None = None
+    health_status: str | None = None
+    health_report: dict[str, Any] | None = None
+    hardware_inventory: dict[str, Any] | None = None
+    directory_context: dict[str, Any] | None = None
     active_chunk_id: str | None = None
     offer: dict[str, Any] | None = None
     local_decision: dict[str, Any] | None = None
@@ -144,6 +165,7 @@ class NodeHeartbeatRequest(BaseModel):
     local_override_state: str | None = None
     power_mode_simulated: bool = True
     host_cpu_percent: float | None = None
+    emergency_stop_active: bool | None = None
 
 
 class NodePowerRequest(BaseModel):
@@ -208,6 +230,18 @@ class NodeOut(BaseModel):
     connected: bool
     last_heartbeat_at: datetime | None
     updated_at: datetime
+    # Additive v2 health, tier, operational state & compliance fields (frozen UI safe)
+    performance_tier: str = "unknown"
+    initial_cohort: str = "unclassified"
+    operational_state: str = "unknown"
+    energy_saving_substate: str = "none"
+    health_status: str = "unknown"
+    active_faults_count: int = 0
+    data_clearance: str = "internal"
+    scratch_free_gb: float = 10.0
+    network_speed_mbps: float = 100.0
+    supported_executors: list[str] = Field(default_factory=list)
+    last_retest_at: datetime | None = None
 
 
 # ============================================================================
@@ -263,6 +297,8 @@ class ChunkCompleteRequest(BaseModel):
     site_id: str | None = None
     attempt_id: str | None = None
     lease_id: str | None = None
+    task_type: str = "rag_embeddings"
+    executor_version: str = "v2.0"
     docs_processed: int
     embedding_dim: int = 384
     avg_vector_norm: float = 1.0
@@ -272,6 +308,7 @@ class ChunkCompleteRequest(BaseModel):
     cold_start: bool = False
     vector_checksum: str | None = None
     doc_outputs: list[DocumentEmbeddingPayload] = Field(default_factory=list)
+    item_outputs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ChunkPreemptedRequest(BaseModel):
@@ -279,6 +316,8 @@ class ChunkPreemptedRequest(BaseModel):
     site_id: str | None = None
     attempt_id: str | None = None
     lease_id: str | None = None
+    task_type: str = "rag_embeddings"
+    executor_version: str = "v2.0"
     docs_completed_before_preempt: int = 0
     preemption_latency_ms: float = 0.0
     model_load_ms: float = 0.0
@@ -286,6 +325,7 @@ class ChunkPreemptedRequest(BaseModel):
     cold_start: bool = False
     reason: str = "LOCAL_STOP"
     doc_outputs: list[DocumentEmbeddingPayload] = Field(default_factory=list)
+    item_outputs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class JobCreateRequest(BaseModel):
@@ -298,6 +338,14 @@ class JobCreateRequest(BaseModel):
     deadline_sec: int = Field(default=90, ge=10, le=3600)
     priority: JobPriority = "normal"
     power_cap_watts: float | None = None
+    data_label: str = "internal"
+    required_cpu_cores: float = Field(default=0.5, ge=0.1, le=64.0)
+    required_ram_gb: float = Field(default=0.5, ge=0.1, le=256.0)
+    required_gpu_count: int = Field(default=0, ge=0, le=8)
+    required_scratch_gb: float = Field(default=0.1, ge=0.0, le=500.0)
+    required_bandwidth_mbps: float = Field(default=1.0, ge=0.1, le=10000.0)
+    items: list[dict[str, Any]] | None = None
+    retention_policy: str = "delete_after_ack"
 
 
 class JobPriorityUpdateRequest(BaseModel):
@@ -344,6 +392,15 @@ class JobOut(BaseModel):
     created_at: datetime
     started_at: datetime | None
     completed_at: datetime | None
+    # Additive v2 multi-workload & Server Agent linkage fields
+    executor_version: str = "v2.0"
+    data_label: str = "internal"
+    unit_label: str = "docs"
+    demand_id: str | None = None
+    source_agent_id: str | None = None
+    external_job_id: str | None = None
+    input_digest: str | None = None
+    result_digest: str | None = None
 
 
 class GoalSubmitRequest(BaseModel):
@@ -733,3 +790,147 @@ class FinalEfficiencyReport(BaseModel):
     policy_outcomes: dict[str, int] = Field(default_factory=dict)
     executive_summary_he: str
     key_events: list[dict[str, Any]]
+
+
+# ============================================================================
+# V2 Health, Maintenance, Server Agent, Placement Comparator & 20k Sim Schemas
+# ============================================================================
+
+
+class IncidentAcknowledgeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note_he: str = Field(default="התקלה נלקחה לטיפול טכנאי.", max_length=500)
+
+
+class LabFaultRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["inject", "clear"] = "inject"
+    check_name: str | None = None
+    reason_code: str = "INJECTED_LAB_FAULT"
+    reason_he: str = "תקלת מעבדה מוזרקת"
+    severity: Literal["low", "medium", "high", "critical"] = "high"
+    safe_remediation_he: str | None = None
+    temperature_c: float | None = None
+    scratch_free_gb: float | None = None
+    auto_retest: bool = False
+
+
+class ProtectedSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active: bool = True
+
+
+class ServerAgentHeartbeatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str = Field(min_length=1, max_length=64)
+    source_app_id: str = Field(min_length=1, max_length=64)
+    status: str = Field(default="online", max_length=32)
+    source_cpu_percent: float = Field(default=0.0, ge=0.0, le=100.0)
+    source_ram_percent: float = Field(default=0.0, ge=0.0, le=100.0)
+    verified_gpu_count: int = Field(default=0, ge=0, le=32)
+    queue_depth: int = Field(default=0, ge=0, le=100000)
+    oldest_wait_sec: float = Field(default=0.0, ge=0.0)
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class ServerAgentDemandCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str = Field(min_length=4, max_length=128)
+    source_app_id: str = Field(min_length=1, max_length=64)
+    external_job_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(default="משימת Server Agent", max_length=200)
+    task_type: str = Field(min_length=1, max_length=64)
+    executor_version: str = Field(default="v1.0", max_length=32)
+    input_version: str = Field(default="v1", max_length=32)
+    input_digest: str = Field(min_length=8, max_length=64)
+    item_count: int = Field(ge=1, le=2000)
+    unit_label: str = Field(default="items", max_length=32)
+    data_label: str = Field(default="internal", max_length=32)
+    permitted_sites: list[str] | None = None
+    priority: JobPriority = "normal"
+    deadline_sec: int = Field(default=120, ge=10, le=3600)
+    required_cpu_cores: float = Field(default=0.5, ge=0.1, le=64.0)
+    required_ram_gb: float = Field(default=0.5, ge=0.1, le=256.0)
+    required_gpu_count: int = Field(default=0, ge=0, le=8)
+    required_scratch_gb: float = Field(default=0.1, ge=0.0, le=500.0)
+    required_bandwidth_mbps: float = Field(default=1.0, ge=0.1, le=10000.0)
+    retention_policy: str = Field(default="delete_after_ack", max_length=64)
+
+
+class ServerAgentInputsUploadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_version: str = Field(default="v1", max_length=32)
+    start_index: int = Field(default=0, ge=0)
+    finalize: bool = False
+    items: list[dict[str, Any]] = Field(min_length=1, max_length=250)
+
+
+class ServerAgentAckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    delivery_idempotency_key: str = Field(min_length=4, max_length=160)
+    verified_at_source: bool = True
+    result_digest: str = Field(default="", max_length=64)
+
+
+class PlacementComparisonRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_type: str = "rag_embeddings"
+    item_count: int = Field(default=100, ge=1, le=100000)
+    useful_core_hours: float = Field(default=10.0, gt=0.0, le=100000.0)
+    tariff_ils_per_kwh: float = Field(default=0.62, ge=0.01, le=20.0)
+    on_prem_server_w_per_core: float = Field(default=22.0, gt=0.0, le=200.0)
+    on_prem_pue: float = Field(default=1.55, ge=1.0, le=3.0)
+    on_prem_idle_overhead_w: float = Field(default=140.0, ge=0.0, le=2000.0)
+    endpoint_delta_w_per_core: float = Field(default=14.0, gt=0.0, le=200.0)
+    endpoint_infra_overhead_kwh: float = Field(default=0.05, ge=0.0, le=500.0)
+    cloud_rate_ils_per_core_hour: float = Field(default=0.18, ge=0.0, le=100.0)
+    cloud_egress_gb: float = Field(default=0.5, ge=0.0, le=100000.0)
+    cloud_egress_ils_per_gb: float = Field(default=0.33, ge=0.0, le=50.0)
+    data_transfer_allowed_to_cloud: bool = False
+
+
+class Enterprise20kSimulationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    total_workstations: int = Field(default=20000, ge=1, le=500000)
+    healthy_strong_count: int = Field(default=8000, ge=0, le=500000)
+    healthy_medium_count: int = Field(default=2500, ge=0, le=500000)
+    weak_count: int = Field(default=4000, ge=0, le=500000)
+    protected_count: int = Field(default=3000, ge=0, le=500000)
+    faulty_repairable_count: int = Field(default=2500, ge=0, le=500000)
+    days_per_month: int = Field(default=22, ge=1, le=31)
+    tariff_ils_per_kwh: float = Field(default=0.62, ge=0.01, le=20.0)
+    strong_offered_cores: float = Field(default=6.0, ge=0.5, le=64.0)
+    medium_offered_cores: float = Field(default=3.0, ge=0.5, le=32.0)
+    repair_recovery_fraction: float = Field(default=0.80, ge=0.0, le=1.0)
+    successful_off_fraction: float = Field(default=0.65, ge=0.0, le=1.0)
+    hours_off_per_day: float = Field(default=10.0, ge=0.0, le=24.0)
+    available_fraction: float = Field(default=0.55, ge=0.0, le=1.0)
+    idle_window_hours: float = Field(default=8.0, ge=0.0, le=24.0)
+    utilized_fraction: float = Field(default=0.50, ge=0.0, le=1.0)
+    useful_fraction: float = Field(default=0.90, ge=0.0, le=1.0)
+    added_infrastructure_kwh_month: float = Field(default=420.0, ge=0.0, le=1000000.0)
+    displaced_server_kwh_month: float = Field(default=0.0, ge=0.0, le=10000000.0)
+
+    @model_validator(mode="after")
+    def _validate_disjoint_20k(self) -> Enterprise20kSimulationRequest:
+        s = (
+            self.healthy_strong_count
+            + self.healthy_medium_count
+            + self.weak_count
+            + self.protected_count
+            + self.faulty_repairable_count
+        )
+        if s != self.total_workstations:
+            raise ValueError(
+                f"Disjoint 20k counts sum to {s}, which does not equal total_workstations={self.total_workstations}"
+            )
+        return self

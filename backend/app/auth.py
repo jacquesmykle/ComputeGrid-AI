@@ -1,11 +1,14 @@
-"""Role-based authentication & authorization (viewer, operator, admin, gateway, endpoint).
+"""Role-based authentication & authorization (viewer, operator, admin, gateway, endpoint, server_agent).
 
 Security invariants:
 - `AUTH_MODE=enforced` (production / ESXi default) requires authenticated session or bearer credentials
   for all API and WebSocket routes. There is NO unrestricted role switcher.
 - `AUTH_MODE=lab_demo` is permitted ONLY for isolated local development/testing.
 - Releasing a latched Emergency Stop ALWAYS requires fresh administrator re-authentication.
-- Gateway and endpoint credentials are strictly separated from operator/admin roles and bound to site identity.
+- Machine credentials (gateway, endpoint, server_agent) are strictly separated from browser user accounts.
+  Browser user tokens CANNOT invoke machine transport or Server Agent routes.
+- Untrusted identity headers (`x-client-cert-cn`) are NEVER trusted unless verified via a configured
+  internal mTLS proxy shared secret.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from fastapi import Depends, Header, HTTPException, WebSocket
 from backend.app.config import settings
 
 UserRole = Literal["viewer", "operator", "admin"]
-PrincipalRole = Literal["viewer", "operator", "admin", "gateway", "endpoint"]
+PrincipalRole = Literal["viewer", "operator", "admin", "gateway", "endpoint", "server_agent"]
 
 ROLE_RANK: dict[str, int] = {
     "viewer": 1,
@@ -39,6 +42,7 @@ class AuthPrincipal:
     auth_method: str
     site_id: str | None = None
     node_id: str | None = None
+    agent_id: str | None = None
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -177,8 +181,15 @@ async def require_endpoint_or_gateway(
     authorization: str | None = Header(default=None),
     x_cg_site_id: str | None = Header(default=None),
     x_cg_node_id: str | None = Header(default=None),
+    x_client_cert_cn: str | None = Header(default=None),
+    x_cg_proxy_secret: str | None = Header(default=None),
 ) -> AuthPrincipal:
-    """Separate machine identity guard for endpoint/gateway HTTP transport routes."""
+    """Strictly isolated machine identity guard for endpoint/gateway HTTP transport routes.
+
+    Browser credentials (viewer/operator/admin) are NEVER accepted here.
+    Untrusted `X-Client-Cert-CN` headers are rejected unless `TRUSTED_MTLS_PROXY_SECRET` is configured
+    and matches `X-CG-Proxy-Secret`.
+    """
     if settings.auth_mode == "lab_demo":
         return AuthPrincipal(
             username=x_cg_node_id or "lab-endpoint",
@@ -187,6 +198,31 @@ async def require_endpoint_or_gateway(
             site_id=x_cg_site_id,
             node_id=x_cg_node_id,
         )
+    if (
+        x_client_cert_cn
+        and settings.trusted_mtls_proxy_secret
+        and x_cg_proxy_secret
+        and hmac.compare_digest(x_cg_proxy_secret, settings.trusted_mtls_proxy_secret)
+    ):
+        if x_client_cert_cn.startswith("gateway-"):
+            cn_site = x_client_cert_cn.removeprefix("gateway-")
+            if not x_cg_site_id or x_cg_site_id == cn_site:
+                return AuthPrincipal(
+                    username=x_client_cert_cn,
+                    role="gateway",
+                    auth_method="mtls_cn",
+                    site_id=cn_site,
+                )
+        elif x_client_cert_cn.startswith("endpoint-"):
+            cn_node = x_client_cert_cn.removeprefix("endpoint-")
+            if not x_cg_node_id or x_cg_node_id == cn_node:
+                return AuthPrincipal(
+                    username=x_client_cert_cn,
+                    role="endpoint",
+                    auth_method="mtls_cn",
+                    site_id=x_cg_site_id,
+                    node_id=cn_node,
+                )
     token = _extract_bearer(authorization)
     if token:
         if settings.endpoint_token and hmac.compare_digest(token, settings.endpoint_token):
@@ -205,18 +241,63 @@ async def require_endpoint_or_gateway(
                 auth_method="gateway_token",
                 site_id=x_cg_site_id,
             )
-        # Allow operator/admin tokens only when explicitly calling direct endpoints in tests
-        user_p = verify_session_token(token)
-        if user_p and user_p.role in {"operator", "admin"}:
-            return user_p
 
-    raise HTTPException(status_code=401, detail="אימות עמדה/שער נדרש.")
+    raise HTTPException(status_code=401, detail="אימות מכונה (עמדה/שער) נדרש — אסימוני דפדפן אינם מורשים.")
+
+
+async def require_server_agent(
+    authorization: str | None = Header(default=None),
+    x_cg_agent_id: str | None = Header(default=None),
+) -> AuthPrincipal:
+    """Strictly isolated machine identity guard for application-side Server Agent routes.
+
+    Browser, gateway, and endpoint credentials are NEVER accepted here.
+    """
+    agent_id = (x_cg_agent_id or "SRV-AGENT-01").strip()
+    if settings.auth_mode == "lab_demo":
+        return AuthPrincipal(
+            username=agent_id,
+            role="server_agent",
+            auth_method="lab_demo_local",
+            agent_id=agent_id,
+        )
+    token = _extract_bearer(authorization)
+    tokens = settings.server_agent_tokens
+    if not token or not tokens:
+        raise HTTPException(status_code=401, detail="אימות Server Agent נדרש (fail-closed).")
+
+    if agent_id in tokens and hmac.compare_digest(token, tokens[agent_id]):
+        return AuthPrincipal(
+            username=agent_id,
+            role="server_agent",
+            auth_method="server_agent_token",
+            agent_id=agent_id,
+        )
+    if "default" in tokens and hmac.compare_digest(token, tokens["default"]):
+        return AuthPrincipal(
+            username=agent_id,
+            role="server_agent",
+            auth_method="server_agent_default_token",
+            agent_id=agent_id,
+        )
+    raise HTTPException(status_code=401, detail="אסימון Server Agent לא תקף.")
 
 
 def verify_gateway_ws(ws: WebSocket, site_id: str) -> AuthPrincipal | None:
-    """Authenticate Site Gateway WebSocket via per-site token and/or Caddy mTLS client cert CN."""
+    """Authenticate Site Gateway WebSocket via per-site token or verified internal mTLS proxy assertion.
+
+    Untrusted `x-client-cert-cn` headers are rejected unless `TRUSTED_MTLS_PROXY_SECRET` is configured
+    and matches the `x-cg-proxy-secret` header.
+    """
     client_cn = ws.headers.get("x-client-cert-cn")
-    if client_cn and client_cn == f"gateway-{site_id}":
+    proxy_secret = ws.headers.get("x-cg-proxy-secret")
+    if (
+        client_cn
+        and client_cn == f"gateway-{site_id}"
+        and settings.trusted_mtls_proxy_secret
+        and proxy_secret
+        and hmac.compare_digest(proxy_secret, settings.trusted_mtls_proxy_secret)
+    ):
         return AuthPrincipal(username=client_cn, role="gateway", auth_method="mtls_cn", site_id=site_id)
 
     auth = ws.headers.get("authorization")

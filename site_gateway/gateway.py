@@ -1,4 +1,4 @@
-"""Site Gateway core runtime — agent multiplexing, offer aggregation, site budget enforcement, Master WSS uplink."""
+"""Site Gateway core runtime — agent multiplexing, sustained lab partitions, metrics relay & Master WSS uplink."""
 
 from __future__ import annotations
 
@@ -47,6 +47,8 @@ class SiteGatewayService:
         self._master_ws: Any = None
         self.master_connected: bool = False
         self.partitioned: bool = False
+        self._partition_until_mono: float | None = None
+        self._pending_reregister_nodes: set[str] = set()
         self.emergency_stop_active: bool = False
         self.lab_epoch: int = 1
         self._seq: int = 0
@@ -58,6 +60,7 @@ class SiteGatewayService:
         self.bytes_received: int = 0
         self.dropped_expired_events: int = 0
         self.last_master_contact_mono: float = 0.0
+        self._last_metrics_relay_mono: float = 0.0
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -103,6 +106,10 @@ class SiteGatewayService:
         ttl_sec: float | None = None,
         priority: str | None = None,
     ) -> dict[str, Any]:
+        # While partitioned, drop ordinary upstream traffic so stale heartbeats/offers cannot leak or undo partition!
+        if self.partitioned:
+            self.dropped_expired_events += 1
+            return {}
         eff_ttl = ttl_sec if ttl_sec is not None else self.cfg.event_ttl_sec
         frame = make_gateway_frame(
             frame_type=frame_type,
@@ -114,6 +121,7 @@ class SiteGatewayService:
             ttl_sec=eff_ttl,
             priority=priority,  # type: ignore[arg-type]
         )
+        frame["lab_epoch"] = self.lab_epoch
         async with self._lock:
             if frame["priority"] == "high":
                 self._high_prio_buffer.append(frame)
@@ -136,7 +144,7 @@ class SiteGatewayService:
             if self._agent_sockets.get(node_id) is ws:
                 self._agent_sockets.pop(node_id, None)
             old_offer = self._active_offers.pop(node_id, None)
-        if old_offer:
+        if old_offer and not self.partitioned:
             await self.enqueue_upstream(
                 "offer_withdraw",
                 {"offer_id": old_offer.get("offer_id"), "reason_code": "AGENT_WS_DISCONNECTED"},
@@ -174,7 +182,9 @@ class SiteGatewayService:
         node_id = str(payload.get("node_id", ""))
         async with self._lock:
             self._agent_last_seen[node_id] = time.monotonic()
-        await self.enqueue_upstream("agent_register", payload, node_id=node_id, ttl_sec=30.0)
+            self._pending_reregister_nodes.discard(node_id)
+        if not self.partitioned:
+            await self.enqueue_upstream("agent_register", payload, node_id=node_id, ttl_sec=30.0)
         return {
             "ok": True,
             "node_id": node_id,
@@ -189,19 +199,21 @@ class SiteGatewayService:
         offer = payload.get("offer")
         async with self._lock:
             self._agent_last_seen[node_id] = time.monotonic()
-            if offer and not self.emergency_stop_active:
+            if offer and not self.emergency_stop_active and not self.partitioned:
                 self._active_offers[node_id] = {**offer, "received_at_utc": now.isoformat()}
             else:
                 self._active_offers.pop(node_id, None)
             if "estimated_watts" in payload:
                 self._agent_watts[node_id] = float(payload["estimated_watts"])
+            needs_rereg = node_id in self._pending_reregister_nodes and not self.partitioned
 
-        await self.enqueue_upstream(
-            "agent_heartbeat",
-            payload,
-            node_id=node_id,
-            ttl_sec=self.cfg.offer_ttl_sec,
-        )
+        if not self.partitioned:
+            await self.enqueue_upstream(
+                "agent_heartbeat",
+                payload,
+                node_id=node_id,
+                ttl_sec=self.cfg.offer_ttl_sec,
+            )
         pending = await self.drain_agent_commands(node_id)
         return {
             "ok": True,
@@ -209,6 +221,7 @@ class SiteGatewayService:
             "status": payload.get("status", "available"),
             "lab_epoch": self.lab_epoch,
             "kill_switch_active": self.emergency_stop_active,
+            "require_reregister": needs_rereg,
             "pending_commands": pending,
         }
 
@@ -223,11 +236,13 @@ class SiteGatewayService:
             async with self._lock:
                 self._active_offers.pop(node_id, None)
             await self.enqueue_upstream("offer_withdraw", payload, node_id=node_id, priority="high")
-        elif msg_type in {"power_event", "emergency_stop_ack", "local_decision"}:
+        elif msg_type in {"power_event", "emergency_stop_ack", "local_decision", "health_report", "lab_command_ack"}:
             await self.enqueue_upstream(msg_type, payload, node_id=node_id, priority=frame.get("priority"))
 
     async def handle_chunk_ack(self, job_id: str, chunk_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         node_id = str(payload.get("node_id", ""))
+        if self.partitioned:
+            return {"ok": False, "relayed": False, "reason": "site_partitioned"}
         await self.enqueue_upstream(
             "assignment_ack",
             {"job_id": job_id, "chunk_id": chunk_id, **payload},
@@ -239,6 +254,8 @@ class SiteGatewayService:
 
     async def handle_chunk_complete(self, job_id: str, chunk_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         node_id = str(payload.get("node_id", ""))
+        if self.partitioned:
+            return {"accepted": False, "relayed": False, "reason": "site_partitioned"}
         await self.enqueue_upstream(
             "chunk_complete",
             {"job_id": job_id, "chunk_id": chunk_id, **payload},
@@ -251,6 +268,8 @@ class SiteGatewayService:
         node_id = str(payload.get("node_id", ""))
         async with self._lock:
             self._active_offers.pop(node_id, None)
+        if self.partitioned:
+            return {"ok": False, "relayed": False, "reason": "site_partitioned"}
         await self.enqueue_upstream(
             "chunk_preempted",
             {"job_id": job_id, "chunk_id": chunk_id, **payload},
@@ -260,8 +279,57 @@ class SiteGatewayService:
         )
         return {"ok": True, "relayed": True}
 
+    async def set_partitioned(self, partitioned: bool, *, ttl_sec: float = 120.0) -> None:
+        """Enter or exit controlled lab partition (blocks ordinary traffic & clears offers while preserving mgmt path)."""
+        if partitioned:
+            self.partitioned = True
+            self.master_connected = False
+            self._partition_until_mono = time.monotonic() + max(5.0, min(600.0, float(ttl_sec)))
+            async with self._lock:
+                self._active_offers.clear()
+                self._high_prio_buffer.clear()
+                self._normal_buffer.clear()
+                all_nodes = set(self._agent_sockets.keys()) | set(self._agent_last_seen.keys()) | self.allowed_node_ids
+            # Notify local site agents to stop active work by local safety deadline & withdraw offers
+            for nid in sorted(all_nodes):
+                await self.send_agent_command(
+                    nid,
+                    {
+                        "command": "PREEMPT_CHUNK",
+                        "reason": "SITE_PARTITIONED",
+                    },
+                )
+            logger.warning("[%s] Entered controlled LAB PARTITION (safety timeout %.0fs)", self.site_id, ttl_sec)
+        else:
+            was_part = self.partitioned
+            self.partitioned = False
+            self._partition_until_mono = None
+            if was_part:
+                # Rotate gateway boot session & sequence and force fresh agent re-registration + offers!
+                self.boot_session_id = f"GWBOOT-{uuid.uuid4().hex[:10].upper()}"
+                self._seq = 0
+                async with self._lock:
+                    self._active_offers.clear()
+                    all_nodes = (
+                        set(self._agent_sockets.keys()) | set(self._agent_last_seen.keys()) | self.allowed_node_ids
+                    )
+                    self._pending_reregister_nodes = set(all_nodes)
+                for nid in sorted(all_nodes):
+                    await self.send_agent_command(nid, {"command": "FORCE_REREGISTER", "site_id": self.site_id})
+                # Re-establish fresh hello handshake on next uplink cycle
+                if self._master_ws is not None:
+                    try:
+                        await self._master_ws.close()
+                    except Exception as exc:
+                        logger.debug("[%s] Ignoring WS close error on partition lift: %s", self.site_id, exc)
+                logger.info(
+                    "[%s] Exited LAB PARTITION — rotating session %s and requiring fresh handshake",
+                    self.site_id,
+                    self.boot_session_id,
+                )
+
     async def _validate_and_relay_master_command(self, frame: dict[str, Any]) -> None:
-        """Validate Master command against site membership, fresh offers, and site budgets."""
+        """Validate Master command against site membership, fresh offers, partition state, and site budgets."""
         if is_frame_expired(frame):
             self.dropped_expired_events += 1
             return
@@ -269,6 +337,21 @@ class SiteGatewayService:
         payload = frame.get("payload") if isinstance(frame.get("payload"), dict) else frame
         cmd_type = str(payload.get("command") or frame.get("type", ""))
         target_node = frame.get("node_id") or payload.get("node_id")
+
+        # Safe management command: LAB_PARTITION is ALWAYS processed even during an active partition!
+        if cmd_type == "LAB_PARTITION":
+            if not self.cfg.lab_injectors_enabled:
+                return
+            active = bool(payload.get("active", True))
+            ttl_sec = float(payload.get("ttl_sec", 120.0))
+            await self.set_partitioned(active, ttl_sec=ttl_sec)
+            return
+
+        if self.partitioned:
+            # Reject ordinary work while partitioned
+            if cmd_type in {"ASSIGN_CHUNK", "OFFER_ASSIGNMENT"} and target_node:
+                logger.info("[%s] Dropping %s during active lab partition", self.site_id, cmd_type)
+            return
 
         if cmd_type == "EMERGENCY_STOP":
             active = bool(payload.get("active", True))
@@ -318,8 +401,7 @@ class SiteGatewayService:
             logger.warning("[%s] Rejected Master command for non-member node %s", self.site_id, target_node)
             return
 
-        if cmd_type == "ASSIGN_CHUNK":
-            # Gateway MUST verify fresh local offer and site budget; never invents assignments
+        if cmd_type in {"ASSIGN_CHUNK", "OFFER_ASSIGNMENT"}:
             if self.emergency_stop_active:
                 await self.enqueue_upstream(
                     "assignment_ack",
@@ -372,14 +454,6 @@ class SiteGatewayService:
         except Exception:
             return True
 
-    async def set_partitioned(self, partitioned: bool) -> None:
-        self.partitioned = partitioned
-        if partitioned and self._master_ws is not None:
-            try:
-                await self._master_ws.close()
-            except Exception as exc:
-                logger.debug("[%s] Ignoring master WS close error during partition: %s", self.site_id, exc)
-
     async def run_master_uplink(self) -> None:
         """Maintain single authenticated, reconnecting WSS connection to Master `/ws/gateway/{site_id}`."""
         ws_url = to_ws_url(self.cfg.master_url, f"/ws/gateway/{self.site_id}")
@@ -396,10 +470,10 @@ class SiteGatewayService:
         sweep_task = asyncio.create_task(self._offer_expiry_sweep_loop())
         try:
             while not self._stop_event.is_set():
-                if self.partitioned:
-                    self.master_connected = False
-                    await asyncio.sleep(0.5)
-                    continue
+                # Auto-expire safety timeout for controlled lab partition
+                if self.partitioned and self._partition_until_mono and time.monotonic() >= self._partition_until_mono:
+                    await self.set_partitioned(False)
+
                 try:
                     kwargs: dict[str, Any] = {
                         "ping_interval": 15,
@@ -411,36 +485,40 @@ class SiteGatewayService:
 
                     async with websockets.connect(ws_url, **kwargs) as ws:
                         self._master_ws = ws
-                        self.master_connected = True
                         self.last_master_contact_mono = time.monotonic()
                         backoff = 1.0
-                        logger.info("[%s] Connected to Master WSS %s", self.site_id, ws_url)
 
-                        # Send hello & reconcile
-                        hello = make_gateway_frame(
-                            frame_type="gateway_hello",
-                            site_id=self.site_id,
-                            boot_session_id=self.boot_session_id,
-                            seq=self._next_seq(),
-                            payload={
-                                "site_id": self.site_id,
-                                "display_name_he": self.cfg.site_display_name_he,
-                                "protocol_version": PROTOCOL_VERSION,
-                                "max_power_watts": self.cfg.max_site_power_watts,
-                                "connected_agents": sorted(self._agent_sockets.keys()),
-                                "emergency_stop_active": self.emergency_stop_active,
-                            },
-                            priority="high",
-                        )
-                        raw_hello = json.dumps(hello, ensure_ascii=False)
-                        await ws.send(raw_hello)
-                        self.bytes_sent += len(raw_hello.encode("utf-8"))
+                        if not self.partitioned:
+                            self.master_connected = True
+                            logger.info(
+                                "[%s] Connected to Master WSS %s (boot=%s)", self.site_id, ws_url, self.boot_session_id
+                            )
+                            hello = make_gateway_frame(
+                                frame_type="gateway_hello",
+                                site_id=self.site_id,
+                                boot_session_id=self.boot_session_id,
+                                seq=self._next_seq(),
+                                payload={
+                                    "site_id": self.site_id,
+                                    "display_name_he": self.cfg.site_display_name_he,
+                                    "protocol_version": PROTOCOL_VERSION,
+                                    "max_power_watts": self.cfg.max_site_power_watts,
+                                    "connected_agents": sorted(self._agent_sockets.keys()),
+                                    "emergency_stop_active": self.emergency_stop_active,
+                                },
+                                priority="high",
+                            )
+                            hello["lab_epoch"] = self.lab_epoch
+                            raw_hello = json.dumps(hello, ensure_ascii=False)
+                            await ws.send(raw_hello)
+                            self.bytes_sent += len(raw_hello.encode("utf-8"))
+                        else:
+                            # Management-only channel while partitioned (no hello/heartbeats/offers!)
+                            self.master_connected = False
 
                         sender = asyncio.create_task(self._master_sender_loop(ws))
                         try:
                             async for raw in ws:
-                                if self.partitioned:
-                                    break
                                 self.last_master_contact_mono = time.monotonic()
                                 self.bytes_received += len(str(raw).encode("utf-8"))
                                 try:
@@ -466,7 +544,24 @@ class SiteGatewayService:
             await asyncio.gather(sweep_task, return_exceptions=True)
 
     async def _master_sender_loop(self, ws: Any) -> None:
-        while not self._stop_event.is_set() and not self.partitioned:
+        while not self._stop_event.is_set():
+            # While partitioned, send ONLY management keepalive ping (no heartbeats, offers, or ordinary traffic!)
+            if self.partitioned:
+                if self._partition_until_mono and time.monotonic() >= self._partition_until_mono:
+                    await self.set_partitioned(False)
+                    return
+                mgmt = {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "gateway_mgmt_poll",
+                    "site_id": self.site_id,
+                    "partitioned": True,
+                    "timestamp_utc": utcnow().isoformat(),
+                    "payload": {"partitioned": True},
+                }
+                await ws.send(json.dumps(mgmt, ensure_ascii=False))
+                await asyncio.sleep(1.5)
+                continue
+
             frame: dict[str, Any] | None = None
             async with self._lock:
                 while self._high_prio_buffer:
@@ -491,7 +586,8 @@ class SiteGatewayService:
                 try:
                     await asyncio.wait_for(self._buffer_event.wait(), timeout=2.0)
                 except TimeoutError:
-                    # Periodic gateway heartbeat to keep site freshness up to date
+                    if self.partitioned:
+                        continue
                     hb = make_gateway_frame(
                         frame_type="gateway_heartbeat",
                         site_id=self.site_id,
@@ -505,9 +601,28 @@ class SiteGatewayService:
                         },
                         ttl_sec=10.0,
                     )
+                    hb["lab_epoch"] = self.lab_epoch
                     raw_hb = json.dumps(hb, ensure_ascii=False)
                     await ws.send(raw_hb)
                     self.bytes_sent += len(raw_hb.encode("utf-8"))
+
+                    # Periodically relay authenticated gateway metrics over WSS so Master's private Prometheus
+                    # gets real per-site gateway gauges without opening inbound ports on Site VMs!
+                    now_m = time.monotonic()
+                    if (now_m - self._last_metrics_relay_mono) >= self.cfg.metrics_relay_interval_sec:
+                        self._last_metrics_relay_mono = now_m
+                        m_frame = make_gateway_frame(
+                            frame_type="gateway_metrics",
+                            site_id=self.site_id,
+                            boot_session_id=self.boot_session_id,
+                            seq=self._next_seq(),
+                            payload=self.get_health_summary(),
+                            ttl_sec=15.0,
+                        )
+                        m_frame["lab_epoch"] = self.lab_epoch
+                        raw_m = json.dumps(m_frame, ensure_ascii=False)
+                        await ws.send(raw_m)
+                        self.bytes_sent += len(raw_m.encode("utf-8"))
                 continue
 
             raw = json.dumps(frame, ensure_ascii=False)
@@ -523,13 +638,14 @@ class SiteGatewayService:
                         if self._is_offer_expired(offer):
                             expired_nodes.append((nid, str(offer.get("offer_id", ""))))
                             self._active_offers.pop(nid, None)
-                for nid, oid in expired_nodes:
-                    await self.enqueue_upstream(
-                        "offer_withdraw",
-                        {"offer_id": oid, "reason_code": "OFFER_EXPIRED"},
-                        node_id=nid,
-                        priority="high",
-                    )
+                if not self.partitioned:
+                    for nid, oid in expired_nodes:
+                        await self.enqueue_upstream(
+                            "offer_withdraw",
+                            {"offer_id": oid, "reason_code": "OFFER_EXPIRED"},
+                            node_id=nid,
+                            priority="high",
+                        )
             except asyncio.CancelledError:
                 return
             await asyncio.sleep(2.0)
@@ -545,11 +661,13 @@ class SiteGatewayService:
             "site_id": self.site_id,
             "display_name_he": self.cfg.site_display_name_he,
             "protocol_version": PROTOCOL_VERSION,
-            "master_connected": self.master_connected,
+            "boot_session_id": self.boot_session_id,
+            "master_connected": self.master_connected and not self.partitioned,
             "partitioned": self.partitioned,
             "connected_agents": len(self._agent_sockets),
             "active_offers": len(self._active_offers),
             "buffered_events": len(self._high_prio_buffer) + len(self._normal_buffer),
+            "dropped_expired_events": self.dropped_expired_events,
             "reconnect_count": self.reconnect_count,
             "bytes_sent": self.bytes_sent,
             "bytes_received": self.bytes_received,
@@ -565,6 +683,9 @@ class SiteGatewayService:
             "# HELP cg_gateway_master_connected Whether site gateway WSS uplink to Master is active",
             "# TYPE cg_gateway_master_connected gauge",
             f'cg_gateway_master_connected{{site_id="{sid}"}} {1 if h["master_connected"] else 0}',
+            "# HELP cg_gateway_partitioned Whether controlled lab partition is active",
+            "# TYPE cg_gateway_partitioned gauge",
+            f'cg_gateway_partitioned{{site_id="{sid}"}} {1 if h["partitioned"] else 0}',
             "# HELP cg_gateway_connected_agents Number of site endpoint agents connected",
             "# TYPE cg_gateway_connected_agents gauge",
             f'cg_gateway_connected_agents{{site_id="{sid}"}} {h["connected_agents"]}',

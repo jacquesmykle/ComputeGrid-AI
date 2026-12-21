@@ -231,10 +231,9 @@ class PolicyEngine:
                 context=ctx,
             )
 
-        if action in {"start_job", "dispatch_chunk"}:
-            task_type = str(ctx.get("task_type", "rag_embeddings"))
-            ok_task, task_code, task_he = is_task_type_executable(task_type)
-            if not ok_task:
+        if action in {"start_job", "dispatch_chunk", "reallocate_job"}:
+            allowed_sites_check = ctx.get("allowed_sites")
+            if allowed_sites_check is not None and len(allowed_sites_check) == 0:
                 return await self._finish(
                     session,
                     actor=actor,
@@ -243,10 +242,40 @@ class PolicyEngine:
                     action=action,
                     target_node_id=target_node_id,
                     approved=False,
-                    rule_name=task_code,
-                    reason_he=task_he,
+                    rule_name="EMPTY_SITE_POLICY_INTERSECTION",
+                    reason_he="מדיניות האתרים המורשים ריקה (חיתוך ריק) — ההרצה נדחית.",
                     context=ctx,
                 )
+            data_label_check = str(ctx.get("data_label", "internal"))
+            if data_label_check == "restricted":
+                return await self._finish(
+                    session,
+                    actor=actor,
+                    actor_role=actor_role,
+                    job_id=job_id,
+                    action=action,
+                    target_node_id=target_node_id,
+                    approved=False,
+                    rule_name="DATA_CLEARANCE_DENIED",
+                    reason_he="סיווג המידע 'restricted' אסור להעברה לעמדות קצה.",
+                    context=ctx,
+                )
+            if action in {"start_job", "dispatch_chunk"}:
+                task_type = str(ctx.get("task_type", "rag_embeddings"))
+                ok_task, task_code, task_he = is_task_type_executable(task_type)
+                if not ok_task:
+                    return await self._finish(
+                        session,
+                        actor=actor,
+                        actor_role=actor_role,
+                        job_id=job_id,
+                        action=action,
+                        target_node_id=target_node_id,
+                        approved=False,
+                        rule_name=task_code,
+                        reason_he=task_he,
+                        context=ctx,
+                    )
 
         # In gateway/two-site mode, remote power commands are disabled (endpoint owns power)
         if settings.is_gateway_topology and action in {"sleep_node", "wake_node", "shutdown_node"}:
@@ -332,6 +361,12 @@ class PolicyEngine:
                     policy=state,
                     task_type=str(ctx.get("task_type", "rag_embeddings")),
                     allowed_sites=allowed_sites,
+                    data_label=str(ctx.get("data_label", "internal")),
+                    required_cpu_cores=float(ctx.get("required_cpu_cores", 0.25)),
+                    required_ram_gb=float(ctx.get("required_ram_gb", 0.25)),
+                    required_gpu_count=int(ctx.get("required_gpu_count", 0)),
+                    required_scratch_gb=float(ctx.get("required_scratch_gb", 0.1)),
+                    required_bandwidth_mbps=float(ctx.get("required_bandwidth_mbps", 1.0)),
                     require_fresh_offer=require_fresh_offer,
                     require_connected=require_connected,
                 )
@@ -400,11 +435,16 @@ class PolicyEngine:
                     )
 
         # Strictest applicable power cap check (job vs site vs fleet)
+        # Note: transparently queueing a job with 0 dispatched nodes (`queued=True`) does not add wattage yet!
         effective_power_cap = compute_strictest_power_cap(
             policy_cap=state.max_cluster_power_watts,
             job_cap=ctx.get("power_cap_watts"),
         )
-        if effective_power_cap is not None and action in {"dispatch_chunk", "start_job", "wake_node"}:
+        if (
+            effective_power_cap is not None
+            and action in {"dispatch_chunk", "start_job", "wake_node"}
+            and not (action == "start_job" and ctx.get("queued") and not target_ids)
+        ):
             projected_watts = self._estimate_projected_cluster_watts(all_nodes, action, target_ids)
             if projected_watts > effective_power_cap + 1e-6:
                 return await self._finish(

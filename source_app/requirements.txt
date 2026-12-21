@@ -1,0 +1,9 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+psutil>=6.0.0
+numpy>=1.26.0
+pillow>=10.4.0
+fastembed>=0.7.0
+onnxruntime>=1.29.0
+tzdata>=2024.1

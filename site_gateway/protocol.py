@@ -6,16 +6,20 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-PROTOCOL_VERSION = "2.0"
+PROTOCOL_VERSION = "2.1"
 
 HIGH_PRIORITY_TYPES = frozenset(
     {
         "EMERGENCY_STOP",
         "CANCEL_CHUNK",
         "PREEMPT_CHUNK",
+        "LAB_PARTITION",
+        "RUN_HEALTH_RETEST",
         "offer_withdraw",
         "emergency_stop_ack",
         "chunk_preempted",
+        "health_report",
+        "lab_command_ack",
     }
 )
 

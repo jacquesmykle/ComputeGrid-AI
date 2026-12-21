@@ -2,8 +2,11 @@
 
 Privacy & safety invariants:
 - Group resolution MUST happen before learning; protected workstations NEVER record or learn schedules.
-- Stores ONLY coarse 15-minute buckets and a local pseudonymous user key (never keystrokes, mouse
-  coordinates, screenshots, files, or application/window titles).
+- Stores ONLY coarse 15-minute buckets and bounded aggregate utilization history under a local
+  pseudonymous user key (never keystrokes, mouse coordinates, screenshots, files, raw account names,
+  or application/window titles).
+- Keeps real observed history (`is_seeded=False`) strictly separated from clearly labeled synthetic
+  seeded history (`is_seeded=True`) and persists per-agent state privately across container restarts.
 - Uses a rolling 28-day window (configurable), minimum 3 comparable days, 30-minute end buffer,
   robust quantiles, and explicit site timezone (e.g., Asia/Jerusalem) handling DST, weekends,
   holidays, irregular schedules, and shifts crossing midnight.
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import statistics
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -23,7 +27,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from endpoint_agent.models import ConfidenceBand, PolicyGroup, ScheduleForecast
+from endpoint_agent.models import ConfidenceBand, PolicyGroup, PresenceState, ScheduleForecast
 
 logger = logging.getLogger("computegrid.schedule_learner")
 
@@ -106,7 +110,7 @@ def _percentile(sorted_vals: list[float], q: float) -> float:
 
 
 class LocalScheduleLearner:
-    """Per-endpoint local schedule learner using coarse 15-min buckets and robust quantiles."""
+    """Per-endpoint local schedule learner using coarse 15-min buckets, separate observed/synthetic stores & quantiles."""
 
     def __init__(
         self,
@@ -132,32 +136,173 @@ class LocalScheduleLearner:
         self.evening_window_start = evening_window_start
         self.evening_window_end = evening_window_end
         self.state_path = state_path
-        self._records: list[CoarseDayRecord] = []
+
+        # Keep real observed records strictly separated from clearly labeled synthetic seeded records
+        self._observed_records: list[CoarseDayRecord] = []
+        self._seeded_records: list[CoarseDayRecord] = []
+        # Bounded aggregate 15-min utilization buckets (date_iso:slot_0..95 -> avg cpu%)
+        self._utilization_buckets: dict[str, dict[str, float]] = {}
+        # Live session tracker for recording real transitions via record_day()
+        self._active_day_window: dict[str, dict[str, Any]] = {}
+        self._last_presence_state: PresenceState | None = None
         self._load_state()
+
+    @property
+    def observed_records(self) -> list[CoarseDayRecord]:
+        return list(self._observed_records)
+
+    @property
+    def seeded_records(self) -> list[CoarseDayRecord]:
+        return list(self._seeded_records)
+
+    @property
+    def _records(self) -> list[CoarseDayRecord]:
+        """Combined view (prefers real observed records over synthetic seeded ones for the same day)."""
+        obs_keys = {(r.user_key, r.date_iso) for r in self._observed_records}
+        merged = list(self._observed_records)
+        for r in self._seeded_records:
+            if (r.user_key, r.date_iso) not in obs_keys:
+                merged.append(r)
+        return merged
 
     def _load_state(self) -> None:
         if self.state_path and self.state_path.exists():
             try:
                 raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-                self._records = [CoarseDayRecord(**r) for r in raw if isinstance(r, dict)]
+                if isinstance(raw, list):
+                    # Legacy flat list format compatibility
+                    for r in raw:
+                        if not isinstance(r, dict):
+                            continue
+                        rec = CoarseDayRecord(**r)
+                        if rec.is_seeded:
+                            self._seeded_records.append(rec)
+                        else:
+                            self._observed_records.append(rec)
+                elif isinstance(raw, dict):
+                    self._observed_records = [
+                        CoarseDayRecord(**r) for r in raw.get("observed_records", []) if isinstance(r, dict)
+                    ]
+                    self._seeded_records = [
+                        CoarseDayRecord(**r) for r in raw.get("seeded_records", []) if isinstance(r, dict)
+                    ]
+                    util = raw.get("utilization_buckets")
+                    if isinstance(util, dict):
+                        self._utilization_buckets = dict(util)
             except Exception:
-                self._records = []
+                self._observed_records = []
+                self._seeded_records = []
+                self._utilization_buckets = {}
 
     def _save_state(self) -> None:
         if not self.state_path:
             return
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(
-                json.dumps([r.to_dict() for r in self._records], ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            payload = {
+                "schema_version": "2.1",
+                "timezone": self.timezone_name,
+                "observed_records": [r.to_dict() for r in self._observed_records],
+                "seeded_records": [r.to_dict() for r in self._seeded_records],
+                "utilization_buckets": self._utilization_buckets,
+            }
+            self.state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                os.chmod(self.state_path, 0o600)
+            except OSError:
+                pass
         except Exception as exc:
             logger.debug("Failed to persist schedule learner state to %s: %s", self.state_path, exc)
 
-    def clear(self) -> None:
-        self._records.clear()
+    def clear(self, *, include_observed: bool = True) -> None:
+        if include_observed:
+            self._observed_records.clear()
+            self._utilization_buckets.clear()
+            self._active_day_window.clear()
+        self._seeded_records.clear()
         self._save_state()
+
+    def observe_presence_transition(
+        self,
+        *,
+        policy_group: PolicyGroup,
+        user_key: str,
+        presence_state: PresenceState,
+        cpu_percent: float,
+        now_utc: datetime,
+        local_consent: bool = True,
+    ) -> bool:
+        """Connect real permitted session transitions to coarse 15-min observed history & utilization buckets.
+
+        Protected workstations or opted-out users NEVER record history!
+        """
+        if policy_group == "protected" or not local_consent:
+            return False
+
+        local_dt = now_utc.astimezone(self.tz)
+        date_iso = local_dt.date().isoformat()
+        local_hour = local_dt.hour + local_dt.minute / 60.0
+        slot_idx = int((local_dt.hour * 60 + local_dt.minute) // 15)
+        bucket_key = f"{date_iso}:{slot_idx:02d}"
+
+        # Bounded aggregate utilization bucket (max 96*14 = 1344 entries)
+        cur_b = self._utilization_buckets.get(bucket_key)
+        if cur_b is None:
+            self._utilization_buckets[bucket_key] = {"cpu_sum": float(cpu_percent), "samples": 1.0}
+        else:
+            cur_b["cpu_sum"] += float(cpu_percent)
+            cur_b["samples"] += 1.0
+        if len(self._utilization_buckets) > 1344:
+            # Prune oldest keys deterministically
+            for old_k in sorted(self._utilization_buckets.keys())[:-1344]:
+                self._utilization_buckets.pop(old_k, None)
+
+        is_active_now = presence_state in {"active", "remote_active"}
+        was_active = self._last_presence_state in {"active", "remote_active"}
+        self._last_presence_state = presence_state
+
+        recorded = False
+        win = self._active_day_window.get(user_key)
+        if is_active_now:
+            if win is None or win["date_iso"] != date_iso:
+                # Flush previous day's open window if date rolled over
+                if win is not None:
+                    self.record_day(
+                        policy_group=policy_group,
+                        user_key=user_key,
+                        date_iso=win["date_iso"],
+                        weekday=win["weekday"],
+                        start_hour=win["start_hour"],
+                        end_hour=win["last_active_hour"],
+                        is_seeded=False,
+                    )
+                    recorded = True
+                self._active_day_window[user_key] = {
+                    "date_iso": date_iso,
+                    "weekday": local_dt.weekday(),
+                    "start_hour": local_hour,
+                    "last_active_hour": local_hour + 0.25,
+                }
+            else:
+                # Handle overnight shift continuing past midnight smoothly
+                eff_h = local_hour if local_hour >= win["start_hour"] else (local_hour + 24.0)
+                win["last_active_hour"] = max(win["last_active_hour"], eff_h)
+        elif was_active and win is not None:
+            # User transitioned from active -> idle/locked/logged_off: persist coarse observed day record!
+            eff_end = local_hour if local_hour >= win["start_hour"] else (local_hour + 24.0)
+            win["last_active_hour"] = max(win["last_active_hour"], eff_end)
+            self.record_day(
+                policy_group=policy_group,
+                user_key=user_key,
+                date_iso=win["date_iso"],
+                weekday=win["weekday"],
+                start_hour=win["start_hour"],
+                end_hour=win["last_active_hour"],
+                is_seeded=False,
+            )
+            recorded = True
+
+        return recorded
 
     def record_day(
         self,
@@ -178,9 +323,10 @@ class LocalScheduleLearner:
         # Normalize overnight shift (e.g., 22:00 -> 06:00 represented as end_hour=30.0)
         if e_q <= s_q:
             e_q += 24.0
-        # Deduplicate same (user_key, date_iso)
-        self._records = [r for r in self._records if not (r.user_key == user_key and r.date_iso == date_iso)]
-        self._records.append(
+
+        target_list = self._seeded_records if is_seeded else self._observed_records
+        filtered = [r for r in target_list if not (r.user_key == user_key and r.date_iso == date_iso)]
+        filtered.append(
             CoarseDayRecord(
                 date_iso=date_iso,
                 weekday=weekday,
@@ -190,25 +336,28 @@ class LocalScheduleLearner:
                 is_seeded=is_seeded,
             )
         )
-        self._prune_old_records(date_iso)
+        if is_seeded:
+            self._seeded_records = self._prune_list(filtered, date_iso)
+        else:
+            self._observed_records = self._prune_list(filtered, date_iso)
         self._save_state()
         return True
 
-    def _prune_old_records(self, ref_date_iso: str) -> None:
+    def _prune_list(self, records: list[CoarseDayRecord], ref_date_iso: str) -> list[CoarseDayRecord]:
         try:
             ref = datetime.fromisoformat(ref_date_iso).date()
         except ValueError:
-            return
+            return records
         cutoff = ref - timedelta(days=self.history_days)
         kept: list[CoarseDayRecord] = []
-        for rec in self._records:
+        for rec in records:
             try:
                 d = datetime.fromisoformat(rec.date_iso).date()
                 if d >= cutoff:
                     kept.append(rec)
             except ValueError:
                 continue
-        self._records = kept
+        return kept
 
     def seed_synthetic_history(
         self,
@@ -221,7 +370,7 @@ class LocalScheduleLearner:
         reference_utc: datetime,
         days_back: int = 21,
     ) -> int:
-        """Seed clearly labeled synthetic rolling history for competition demonstrations."""
+        """Seed clearly labeled synthetic rolling history for competition demonstrations (separate from observed)."""
         if policy_group == "protected":
             return 0
         local_ref = reference_utc.astimezone(self.tz).date()
@@ -230,7 +379,6 @@ class LocalScheduleLearner:
             d = local_ref - timedelta(days=offset)
             if d.weekday() not in workdays or d.isoformat() in self.holiday_dates:
                 continue
-            # Slight deterministic +/- 15 min variation so quantiles are realistic
             jitter = ((offset % 3) - 1) * 0.25
             self.record_day(
                 policy_group=policy_group,
@@ -252,7 +400,7 @@ class LocalScheduleLearner:
         now_utc: datetime,
         approved_schedule: dict[str, Any] | None = None,
     ) -> ScheduleForecast:
-        """Forecast whether current local time is safely past expected end-of-work + buffer."""
+        """Forecast whether current local time is safely past expected end-of-work + buffer & idle horizon."""
         if policy_group == "protected":
             return ScheduleForecast(
                 eligible_for_learning=False,
@@ -267,6 +415,9 @@ class LocalScheduleLearner:
                 source="disabled_protected",
                 reason_code="LEARNING_DISABLED_PROTECTED",
                 reason_he="למידת שעות עבודה מושבתת לחלוטין עבור עמדות מוגנות.",
+                expected_idle_horizon_hours=None,
+                observed_days_count=0,
+                synthetic_days_count=0,
             )
 
         local_dt = now_utc.astimezone(self.tz)
@@ -278,19 +429,22 @@ class LocalScheduleLearner:
         in_evening = is_in_evening_window(local_hour, self.evening_window_start, self.evening_window_end)
 
         cutoff_date = local_dt.date() - timedelta(days=self.history_days)
+        all_recs = self._records
+        obs_cnt = sum(1 for r in self._observed_records if r.user_key == user_key)
+        syn_cnt = sum(1 for r in self._seeded_records if r.user_key == user_key)
+
         comparable = [
             r
-            for r in self._records
+            for r in all_recs
             if r.user_key == user_key
             and r.weekday == weekday
             and r.date_iso not in self.holiday_dates
             and datetime.fromisoformat(r.date_iso).date() >= cutoff_date
         ]
-        # Also include prior weekday if checking post-midnight continuation of an overnight shift
         prev_day = local_dt.date() - timedelta(days=1)
         overnight_prev = [
             r
-            for r in self._records
+            for r in all_recs
             if r.user_key == user_key
             and r.weekday == prev_day.weekday()
             and r.end_hour > 24.0
@@ -302,7 +456,6 @@ class LocalScheduleLearner:
         else:
             effective_hour = local_hour
 
-        # Check approved schedule fallback if learned history has insufficient comparable days
         if len(comparable) < self.min_comparable_days:
             if approved_schedule and "end_hour" in approved_schedule:
                 app_start = float(approved_schedule.get("start_hour", 8.5))
@@ -310,6 +463,7 @@ class LocalScheduleLearner:
                 if app_end <= app_start:
                     app_end += 24.0
                 after_end = (is_weekend or is_holiday) or (effective_hour >= app_end + (self.end_buffer_min / 60.0))
+                horizon = round(max(0.0, (24.0 + app_start) - effective_hour), 2) if after_end else 0.0
                 return ScheduleForecast(
                     eligible_for_learning=True,
                     confidence_band="medium",
@@ -323,6 +477,9 @@ class LocalScheduleLearner:
                     source="approved_schedule",
                     reason_code="APPROVED_SCHEDULE_APPLIED",
                     reason_he="היסטוריה חלקית — מופעל לוח זמנים ארגוני מאושר.",
+                    expected_idle_horizon_hours=horizon,
+                    observed_days_count=obs_cnt,
+                    synthetic_days_count=syn_cnt,
                 )
             return ScheduleForecast(
                 eligible_for_learning=True,
@@ -337,6 +494,9 @@ class LocalScheduleLearner:
                 source="observation_only",
                 reason_code="INSUFFICIENT_SCHEDULE_HISTORY",
                 reason_he=f"מצב תצפית בלבד: נצברו {len(comparable)}/{self.min_comparable_days} ימים ברי השוואה.",
+                expected_idle_horizon_hours=None,
+                observed_days_count=obs_cnt,
+                synthetic_days_count=syn_cnt,
             )
 
         starts = sorted(r.start_hour for r in comparable)
@@ -369,14 +529,23 @@ class LocalScheduleLearner:
                 source="observation_only",
                 reason_code="IRREGULAR_SCHEDULE_VARIANCE",
                 reason_he="שונות גבוהה בשעות העבודה (משמרות לא סדירות) — מצב תצפית בלבד ללא פעולה אוטומטית.",
+                expected_idle_horizon_hours=None,
+                observed_days_count=obs_cnt,
+                synthetic_days_count=syn_cnt,
             )
 
         end_with_buffer = p75_end + (self.end_buffer_min / 60.0)
-        # If local time wrapped past midnight for a normal daytime shift (e.g., 01:30 after 17:30 end), treat as after workday
         if p75_end <= 24.0 and local_hour < max(0.0, p50_start - 1.0):
             after_end = True
+            horizon_hrs = round(max(0.5, p50_start - local_hour), 2)
         else:
             after_end = (is_weekend or is_holiday) or (effective_hour >= end_with_buffer)
+            if is_weekend or is_holiday:
+                horizon_hrs = 24.0
+            elif after_end:
+                horizon_hrs = round(max(0.5, (24.0 + p50_start) - effective_hour), 2)
+            else:
+                horizon_hrs = 0.0
 
         return ScheduleForecast(
             eligible_for_learning=True,
@@ -395,4 +564,7 @@ class LocalScheduleLearner:
                 if after_end
                 else f"בתוך חלון העבודה הצפוי (עד {p75_end % 24:04.1f} + {self.end_buffer_min} דק׳ מרווח)."
             ),
+            expected_idle_horizon_hours=horizon_hrs,
+            observed_days_count=obs_cnt,
+            synthetic_days_count=syn_cnt,
         )

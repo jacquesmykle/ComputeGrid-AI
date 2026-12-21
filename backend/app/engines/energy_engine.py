@@ -1,15 +1,17 @@
-"""Single authoritative Energy & Financial Accounting Engine.
+"""Single authoritative Energy Optimization & Financial Accounting Engine.
 
 Covers:
 1. Live interval-based accounting persisted in `energy_intervals` (tariff-locked per interval,
-   coverage tracking, never crediting outages as savings, persists across Master restarts).
-2. Repaired legacy v1 enterprise calculator (rejects unknown/conflicting fields; exact 3.0M verification).
-3. Disjoint, site-aware v2 financial & capacity calculator separating:
-   - Weak PC local shutdown gross electricity savings
-   - Strong PC compute donor extra electricity consumption + infrastructure overhead
-   - Net electricity kWh & ₪ (transparently displaying negative costs without clamping to 0!)
-   - Optional avoided compute spend (defaults to 0 unless verified rate & demand are given)
-   - Offered vs useful CPU core-hours, separate verified GPU-hours, usable RAM GiB
+   honest coverage tracking — disconnected/unverified nodes earn ZERO savings and reduce coverage!,
+   persists across Master restarts):
+   `Net organization kWh saved = avoided idle PC kWh (verified sleep/off) + displaced source-server kWh
+                                 - extra donor kWh - incremental infrastructure kWh.`
+2. Placement & energy optimization comparator (`compare_placements`) comparing eligible site placements,
+   local source execution, deferral, and safe energy opportunities over equivalent work & duration.
+3. Repaired legacy v1 enterprise calculator (rejects unknown/conflicting fields; exact 3.0M verification).
+4. Disjoint, site-aware v2 financial & capacity calculator (preserving +₪99.20 and -₪56.30 examples).
+5. Separate illustrative 20,000-PC video snapshot simulation (8,000 Compute Ready, 2,500 Computing,
+   4,000 Energy Saving, 2,500 Unhealthy, 3,000 Protected; 10,500 qualified) — NEVER seeded into live telemetry!
 """
 
 from __future__ import annotations
@@ -58,12 +60,12 @@ class EnergyEngine:
         power_state: str | None = None,
         off_watts: float = 2.0,
     ) -> float:
-        """Modeled live node wattage clearly distinguishing planned off/sleep vs unknown outage."""
+        """Modeled live node wattage clearly distinguishing planned off, sleep, and unknown outage."""
         if status in {"offline", "error"}:
             return 0.0
         if power_state in {"simulated_off", "confirmed_off"}:
             return round(off_watts, 2)
-        if status == "sleep":
+        if power_state == "simulated_sleep" or status == "sleep":
             return round(sleep_watts, 2)
         clamped_cpu = max(0.0, min(100.0, cpu_percent))
         watts = idle_watts + (load_watts - idle_watts) * (clamped_cpu / 100.0)
@@ -78,7 +80,11 @@ class EnergyEngine:
 
     @staticmethod
     def compute_cluster_power_summary(nodes: list[Node]) -> dict[str, Any]:
-        """Compute honest instantaneous power summary without crediting outages as energy savings."""
+        """Compute honest instantaneous power summary.
+
+        CRITICAL INVARIANT (Section 8.1): Disconnected, stale, or offline machines are UNKNOWN telemetry —
+        they reduce `coverage_pct` (0% when all freshly seeded nodes are disconnected!) and NEVER earn savings.
+        """
         actual_watts = 0.0
         baseline_watts = 0.0
         shutdown_saved_watts = 0.0
@@ -101,8 +107,13 @@ class EnergyEngine:
             if node.policy_group == "protected" or node.is_critical:
                 counts["protected"] += 1
 
-            # Outage / disconnected machines are UNKNOWN telemetry — NEVER infer energy savings from them!
-            if node.status in {"offline", "error"} or node.connection_state == "offline":
+            # Missing/disconnected/offline telemetry is UNKNOWN — never fabricate 100% coverage or savings!
+            is_disconnected = (
+                node.status in {"offline", "error"}
+                or node.connection_state in {"offline", "disconnected"}
+                or (settings.is_gateway_topology and not node.connected)
+            )
+            if is_disconnected:
                 counts["offline"] += 1
                 unknown_nodes += 1
                 continue
@@ -110,7 +121,7 @@ class EnergyEngine:
             known_nodes += 1
             actual_watts += node.estimated_watts
 
-            if node.power_state in {"simulated_off", "confirmed_off"} or node.status == "sleep":
+            if node.power_state in {"simulated_sleep", "simulated_off", "confirmed_off"} or node.status == "sleep":
                 counts["sleep"] += 1
                 if node.power_state in {"simulated_off", "confirmed_off"}:
                     counts["simulated_off"] += 1
@@ -118,7 +129,6 @@ class EnergyEngine:
                 shutdown_saved_watts += max(0.0, node.idle_watts - node.estimated_watts)
             elif node.status == "processing":
                 counts["processing"] += 1
-                # Matched unmanaged baseline: machine sat idle without extra compute load
                 baseline_watts += node.idle_watts
                 extra_compute_watts += max(0.0, node.estimated_watts - node.idle_watts)
             elif node.status == "user_active":
@@ -152,10 +162,12 @@ class EnergyEngine:
         stmt = select(
             func.coalesce(func.sum(EnergyInterval.duration_sec), 0.0),
             func.coalesce(func.sum(EnergyInterval.shutdown_saved_kwh), 0.0),
+            func.coalesce(func.sum(EnergyInterval.displaced_server_kwh), 0.0),
             func.coalesce(func.sum(EnergyInterval.extra_compute_kwh), 0.0),
+            func.coalesce(func.sum(EnergyInterval.incremental_infra_kwh), 0.0),
             func.coalesce(func.sum(EnergyInterval.net_saved_kwh), 0.0),
             func.coalesce(func.sum(EnergyInterval.net_electricity_ils), 0.0),
-            func.coalesce(func.avg(EnergyInterval.coverage_pct), 100.0),
+            func.coalesce(func.avg(EnergyInterval.coverage_pct), 0.0),
             func.count(EnergyInterval.id),
         ).where(EnergyInterval.site_id == site_id)
         row = (await session.execute(stmt)).one()
@@ -164,11 +176,13 @@ class EnergyEngine:
             "total_duration_sec": round(float(row[0]), 2),
             "shutdown_saved_kwh": round(float(row[1]), 6),
             "gross_shutdown_saved_kwh": round(float(row[1]), 6),
-            "extra_compute_kwh": round(float(row[2]), 6),
-            "net_saved_kwh": round(float(row[3]), 6),
-            "net_electricity_ils": round(float(row[4]), 5),
-            "avg_coverage_pct": round(float(row[5]), 1) if int(row[6]) > 0 else 100.0,
-            "interval_count": int(row[6]),
+            "displaced_server_kwh": round(float(row[2]), 6),
+            "extra_compute_kwh": round(float(row[3]), 6),
+            "incremental_infra_kwh": round(float(row[4]), 6),
+            "net_saved_kwh": round(float(row[5]), 6),
+            "net_electricity_ils": round(float(row[6]), 5),
+            "avg_coverage_pct": round(float(row[7]), 1) if int(row[8]) > 0 else 0.0,
+            "interval_count": int(row[8]),
         }
 
     async def record_snapshot(
@@ -176,6 +190,8 @@ class EnergyEngine:
         session: AsyncSession,
         *,
         interval_sec: float | None = None,
+        displaced_server_watts: float = 0.0,
+        incremental_infra_watts: float = 0.0,
     ) -> EnergySnapshot:
         """Persist interval-locked accounting per site and fleet-wide, then broadcast snapshot."""
         result = await session.execute(select(Node))
@@ -184,7 +200,6 @@ class EnergyEngine:
         tariff = policy.tariff_ils_per_kwh if policy else settings.tariff_ils_per_kwh
         now = utcnow()
 
-        # Partition by site + aggregate "ALL"
         scopes: dict[str, list[Node]] = {"ALL": nodes}
         for n in nodes:
             scopes.setdefault(n.site_id, []).append(n)
@@ -194,7 +209,6 @@ class EnergyEngine:
         for scope_id, scope_nodes in scopes.items():
             summary = self.compute_cluster_power_summary(scope_nodes)
 
-            # Determine true elapsed interval from DB if restarted
             prev_ts = self._last_snapshot_at.get(scope_id)
             if prev_ts is None:
                 last_iv_res = await session.execute(
@@ -215,7 +229,6 @@ class EnergyEngine:
                 started_at = now - timedelta(seconds=dt_sec)
             else:
                 raw_dt = (now - prev_ts).total_seconds()
-                # Cap single unmonitored downtime gap at 15s (larger gaps are unmonitored/unknown)
                 dt_sec = max(0.2, min(15.0, raw_dt))
                 started_at = now - timedelta(seconds=dt_sec)
             self._last_snapshot_at[scope_id] = now
@@ -223,8 +236,18 @@ class EnergyEngine:
             dt_hours = dt_sec / 3600.0
             shutdown_saved_kwh = (summary["shutdown_saved_watts_now"] / 1000.0) * dt_hours
             extra_compute_kwh = (summary["extra_compute_watts_now"] / 1000.0) * dt_hours
-            net_saved_kwh = shutdown_saved_kwh - extra_compute_kwh
-            # Interval-locked tariff: changing tariff later NEVER rewrites past intervals!
+            # Shared ESXi host / Master / gateway incremental infra counted ONCE at fleet scope (0 if unmonitored)
+            eff_displaced_kwh = (
+                (max(0.0, displaced_server_watts) / 1000.0) * dt_hours
+                if (scope_id == "ALL" and summary["coverage_pct"] > 0.0)
+                else 0.0
+            )
+            eff_infra_kwh = (
+                (max(0.0, incremental_infra_watts) / 1000.0) * dt_hours
+                if (scope_id == "ALL" and summary["coverage_pct"] > 0.0)
+                else 0.0
+            )
+            net_saved_kwh = shutdown_saved_kwh + eff_displaced_kwh - extra_compute_kwh - eff_infra_kwh
             net_ils = net_saved_kwh * tariff
             source_label = "unknown_outage" if summary["coverage_pct"] == 0.0 else "modeled_from_live_state"
 
@@ -237,7 +260,9 @@ class EnergyEngine:
                 managed_watts=summary["actual_watts"],
                 baseline_watts=summary["baseline_watts"],
                 shutdown_saved_kwh=round(shutdown_saved_kwh, 7),
+                displaced_server_kwh=round(eff_displaced_kwh, 7),
                 extra_compute_kwh=round(extra_compute_kwh, 7),
+                incremental_infra_kwh=round(eff_infra_kwh, 7),
                 net_saved_kwh=round(net_saved_kwh, 7),
                 net_electricity_ils=round(net_ils, 6),
                 coverage_pct=summary["coverage_pct"],
@@ -278,7 +303,6 @@ class EnergyEngine:
             session.add(snap)
             await session.flush()
 
-            # Update Prometheus gauges
             MODELED_POWER_WATTS.labels(site_id=scope_id, series="actual").set(summary["actual_watts"])
             MODELED_POWER_WATTS.labels(site_id=scope_id, series="baseline").set(summary["baseline_watts"])
             ACCOUNTING_COVERAGE_PCT.labels(site_id=scope_id).set(summary["coverage_pct"])
@@ -315,6 +339,274 @@ class EnergyEngine:
             },
         )
         return fleet_snapshot
+
+    @staticmethod
+    def compare_placements(
+        *,
+        task_type: str = "rag_embeddings",
+        item_count: int = 100,
+        useful_core_hours: float = 10.0,
+        tariff_ils_per_kwh: float = 0.62,
+        on_prem_server_w_per_core: float = 22.0,
+        on_prem_pue: float = 1.55,
+        on_prem_idle_overhead_w: float = 140.0,
+        endpoint_delta_w_per_core: float = 14.0,
+        endpoint_infra_overhead_kwh: float = 0.05,
+        cloud_rate_ils_per_core_hour: float = 0.18,
+        cloud_egress_gb: float = 0.5,
+        cloud_egress_ils_per_gb: float = 0.33,
+        data_transfer_allowed_to_cloud: bool = False,
+        allow_deferral_offpeak_discount: float = 0.15,
+        nodes: list[Node] | None = None,
+    ) -> dict[str, Any]:
+        """Compare on-prem server vs ComputeGrid endpoint offload vs deferral vs cloud using explicit assumptions.
+
+        Uses equivalent completed work (`useful_core_hours` / `item_count`) and never fabricates guaranteed savings.
+        """
+        nodes_list = nodes or []
+        eligible_donors = [
+            n
+            for n in nodes_list
+            if n.policy_group == "compute_only"
+            and n.hardware_class == "capable"
+            and n.health_status != "unhealthy"
+            and n.active_faults_count == 0
+            and n.connected
+            and n.offer_active
+        ]
+        energy_eligible = [
+            n
+            for n in nodes_list
+            if n.policy_group == "energy_only"
+            and n.connected
+            and n.power_state == "on"
+            and n.presence_state in {"idle", "logged_off"}
+        ]
+
+        # 1. On-prem server baseline (matched useful_core_hours + PUE + idle window share)
+        est_wall_hours = round(useful_core_hours / 8.0, 4)
+        on_prem_compute_kwh = (on_prem_server_w_per_core * useful_core_hours * on_prem_pue) / 1000.0
+        on_prem_idle_kwh = (on_prem_idle_overhead_w * est_wall_hours * on_prem_pue) / 1000.0
+        on_prem_total_kwh = round(on_prem_compute_kwh + on_prem_idle_kwh, 6)
+        on_prem_cost_ils = round(on_prem_total_kwh * tariff_ils_per_kwh, 5)
+
+        # 2. ComputeGrid idle endpoint offload (delta load over already-on idle PCs + infra overhead)
+        endpoint_donor_kwh = (endpoint_delta_w_per_core * useful_core_hours) / 1000.0
+        endpoint_total_kwh = round(endpoint_donor_kwh + endpoint_infra_overhead_kwh, 6)
+        endpoint_cost_ils = round(endpoint_total_kwh * tariff_ils_per_kwh, 5)
+        net_saved_kwh_vs_on_prem = round(on_prem_total_kwh - endpoint_total_kwh, 6)
+        net_saved_ils_vs_on_prem = round(net_saved_kwh_vs_on_prem * tariff_ils_per_kwh, 5)
+        endpoint_feasible = True if not nodes_list else bool(eligible_donors)
+
+        # 3. Defer to off-peak window (lower tariff, same endpoint energy)
+        offpeak_tariff = round(tariff_ils_per_kwh * (1.0 - allow_deferral_offpeak_discount), 4)
+        defer_cost_ils = round(endpoint_total_kwh * offpeak_tariff, 5)
+
+        # 4. External cloud (blocked when data locality forbids external transfer)
+        if data_transfer_allowed_to_cloud:
+            cloud_compute_ils = round(useful_core_hours * cloud_rate_ils_per_core_hour, 5)
+            cloud_egress_ils = round(cloud_egress_gb * cloud_egress_ils_per_gb, 5)
+            cloud_total_ils = round(cloud_compute_ils + cloud_egress_ils, 5)
+            cloud_option: dict[str, Any] = {
+                "option": "cloud",
+                "allowed": True,
+                "reason_code": "CLOUD_TRANSFER_ALLOWED_BY_POLICY",
+                "compute_cost_ils": cloud_compute_ils,
+                "egress_cost_ils": cloud_egress_ils,
+                "estimated_cost_ils": cloud_total_ils,
+            }
+        else:
+            cloud_option = {
+                "option": "cloud",
+                "allowed": False,
+                "reason_code": "CLOUD_TRANSFER_FORBIDDEN_BY_DATA_LOCALITY",
+                "compute_cost_ils": None,
+                "egress_cost_ils": None,
+                "estimated_cost_ils": None,
+            }
+
+        if endpoint_feasible and net_saved_kwh_vs_on_prem >= 0:
+            recommended = "offload_computegrid"
+            reason_he = (
+                f"הרצה מבוזרת על עמדות כשירות חוסכת כ-{net_saved_kwh_vs_on_prem:.3f} kWh "
+                f"(כ-{net_saved_ils_vs_on_prem:.3f} ₪) ביחס לשרת מקומי תחת ההנחות המוצהרות."
+            )
+        elif not endpoint_feasible:
+            recommended = "keep_local"
+            reason_he = "אין כרגע תורמות עיבוד כשירות עם הצעות תקפות — מומלץ להשאיר בשרת המקור."
+        else:
+            recommended = "keep_local"
+            reason_he = (
+                "תחת הנחות הצריכה הנוכחיות, העברה לעמדות אינה חוסכת חשמל ביחס לשרת המקומי — "
+                "כדאיות ההעברה תלויה בעומס השרת ובקיצור זמן התור."
+            )
+
+        return {
+            "task_type": task_type,
+            "item_count": item_count,
+            "useful_core_hours": useful_core_hours,
+            "measurement_source": "modeled_placement_comparison",
+            "formula": "Net kWh vs on-prem = on_prem_server_kwh - (endpoint_delta_kwh + endpoint_infra_overhead_kwh)",
+            "assumptions": {
+                "tariff_ils_per_kwh": tariff_ils_per_kwh,
+                "on_prem_server_w_per_core": on_prem_server_w_per_core,
+                "on_prem_pue": on_prem_pue,
+                "on_prem_idle_overhead_w": on_prem_idle_overhead_w,
+                "endpoint_delta_w_per_core": endpoint_delta_w_per_core,
+                "endpoint_infra_overhead_kwh": endpoint_infra_overhead_kwh,
+                "cloud_rate_ils_per_core_hour": cloud_rate_ils_per_core_hour,
+                "cloud_egress_gb": cloud_egress_gb,
+                "cloud_egress_ils_per_gb": cloud_egress_ils_per_gb,
+                "data_transfer_allowed_to_cloud": data_transfer_allowed_to_cloud,
+                "live_eligible_donors_count": len(eligible_donors),
+                "live_energy_saving_candidates": [n.node_id for n in energy_eligible],
+            },
+            "on_prem_server": {
+                "option": "keep_local",
+                "estimated_kwh": on_prem_total_kwh,
+                "estimated_cost_ils": on_prem_cost_ils,
+            },
+            "endpoint_offload": {
+                "option": "offload_computegrid",
+                "feasible": endpoint_feasible,
+                "selected_nodes": [n.node_id for n in eligible_donors[:6]],
+                "selected_sites": sorted({n.site_id for n in eligible_donors[:6]}),
+                "donor_delta_kwh": round(endpoint_donor_kwh, 6),
+                "infra_overhead_kwh": round(endpoint_infra_overhead_kwh, 6),
+                "estimated_kwh": endpoint_total_kwh,
+                "estimated_cost_ils": endpoint_cost_ils,
+                "net_saved_kwh_vs_on_prem": net_saved_kwh_vs_on_prem,
+                "net_saved_ils_vs_on_prem": net_saved_ils_vs_on_prem,
+            },
+            "defer_to_offpeak": {
+                "option": "defer_to_offpeak",
+                "feasible": endpoint_feasible,
+                "offpeak_tariff_ils_per_kwh": offpeak_tariff,
+                "estimated_cost_ils": defer_cost_ils if endpoint_feasible else None,
+            },
+            "cloud": cloud_option,
+            "recommended_decision": recommended,
+            "reason_he": reason_he,
+        }
+
+    @classmethod
+    def simulate_20k_illustrative(
+        cls,
+        *,
+        total_workstations: int = 20000,
+        healthy_strong_count: int = 8000,
+        healthy_medium_count: int = 2500,
+        weak_count: int = 4000,
+        protected_count: int = 3000,
+        faulty_repairable_count: int = 2500,
+        days_per_month: int = 22,
+        tariff_ils_per_kwh: float = 0.62,
+        strong_offered_cores: float = 6.0,
+        medium_offered_cores: float = 3.0,
+        repair_recovery_fraction: float = 0.80,
+        successful_off_fraction: float = 0.65,
+        hours_off_per_day: float = 10.0,
+        available_fraction: float = 0.55,
+        idle_window_hours: float = 8.0,
+        utilized_fraction: float = 0.50,
+        useful_fraction: float = 0.90,
+        added_infrastructure_kwh_month: float = 420.0,
+        displaced_server_kwh_month: float = 0.0,
+    ) -> dict[str, Any]:
+        """Reproduce the illustrative 20,000-PC enterprise model strictly separated from live 20-PC lab telemetry.
+
+        NEVER seeded into live telemetry. Disjoint cohort breakdown defaults to:
+          - Healthy Strong (Compute Ready): 8,000
+          - Healthy Medium (Computing):     2,500  (Currently Qualified Compute = 10,500)
+          - Weak (Energy Saving):           4,000
+          - Protected:                      3,000
+          - Faulty / Unhealthy:             2,500  (recoverable potential pending repair)
+          - Total:                         20,000
+        """
+        qualified = healthy_strong_count + healthy_medium_count
+        avg_offered_cores = (
+            round(
+                (healthy_strong_count * strong_offered_cores + healthy_medium_count * medium_offered_cores) / qualified,
+                4,
+            )
+            if qualified > 0
+            else 0.0
+        )
+        base_v2 = cls.simulate_v2(
+            FinancialSimulationRequestV2(
+                schema_version="v2",
+                scenario_preset="video_illustrative_20k",
+                is_hypothetical=True,
+                total_workstations=total_workstations,
+                eligible_weak_count=weak_count,
+                protected_count=protected_count,
+                eligible_strong_count=qualified,
+                unclassified_count=faulty_repairable_count,
+                days=days_per_month,
+                successful_off_fraction=successful_off_fraction,
+                hours_off=hours_off_per_day,
+                baseline_weak_w=40.0,
+                off_w=2.0,
+                available_fraction=available_fraction,
+                idle_window_hours=idle_window_hours,
+                offered_cores_per_pc=avg_offered_cores,
+                usable_ram_gib_per_pc=8.0,
+                utilized_fraction=utilized_fraction,
+                useful_fraction=useful_fraction,
+                compute_w=100.0,
+                donor_baseline_w=40.0,
+                added_infrastructure_kwh=added_infrastructure_kwh_month,
+                tariff_ils_per_kwh=tariff_ils_per_kwh,
+                displaced_equivalent_units=displaced_server_kwh_month,
+                validated_marginal_rate_ils=tariff_ils_per_kwh if displaced_server_kwh_month > 0 else 0.0,
+            )
+        )
+        repaired_pcs = int(round(faulty_repairable_count * repair_recovery_fraction))
+        recoverable_cores = round(repaired_pcs * avg_offered_cores, 1)
+        recoverable_ram_gib = round(repaired_pcs * 8.0, 1)
+
+        return {
+            "schema_version": "v2_illustrative_20k",
+            "is_illustrative_model": True,
+            "is_hypothetical": True,
+            "seeded_into_live_telemetry": False,
+            "measurement_source": "video_illustrative_20k_simulation",
+            "total_workstations": total_workstations,
+            "fleet_composition": {
+                "total_workstations": total_workstations,
+                "healthy_strong": healthy_strong_count,
+                "healthy_medium": healthy_medium_count,
+                "currently_qualified_compute": qualified,
+                "weak_energy_saving": weak_count,
+                "protected": protected_count,
+                "faulty_repairable": faulty_repairable_count,
+            },
+            "operational_state_counts": {
+                "compute_ready": healthy_strong_count,
+                "computing": healthy_medium_count,
+                "energy_saving": weak_count,
+                "unhealthy": faulty_repairable_count,
+                "protected": protected_count,
+                "temporarily_busy": 0,
+                "unknown": 0,
+            },
+            "qualified_compute_workstations": qualified,
+            "unhealthy_recoverable_potential": {
+                "unhealthy_workstations": faulty_repairable_count,
+                "repair_recovery_fraction": repair_recovery_fraction,
+                "expected_recovered_workstations": repaired_pcs,
+                "recoverable_cpu_cores": recoverable_cores,
+                "recoverable_ram_gib": recoverable_ram_gib,
+                "estimated_monthly_recoverable_core_hours": round(
+                    recoverable_cores * idle_window_hours * days_per_month * available_fraction, 1
+                ),
+            },
+            "financial_projection": base_v2.model_dump(mode="json"),
+            "disclaimer_he": (
+                "תרחיש הדגמה היפותטי לצי ארגוני של 20,000 מחשבים — "
+                "מופרד לחלוטין מנתוני מעבדת 20 העמדות החיה ואינו מוזרק לטלמטריה."
+            ),
+        }
 
     @staticmethod
     def simulate_legacy_v1(req: LegacyOrgScaleSimulationRequest) -> OrgScaleSimulationResponse:
@@ -386,7 +678,7 @@ class EnergyEngine:
         calendar_days: int,
         period_label: str,
     ) -> PeriodFinancialMetrics:
-        """Exact v2 formulas matching Section 5 specification verbatim."""
+        """Exact v2 formulas preserving +₪99.20 and -₪56.30 verified examples verbatim."""
         off_pc_hours = eligible_weak_count * successful_off_fraction * hours_off * calendar_days
         gross_saved_kwh = off_pc_hours * (baseline_weak_w - off_w) / 1000.0
 
@@ -399,7 +691,6 @@ class EnergyEngine:
         net_saved_kwh = gross_saved_kwh - extra_compute_kwh - added_infrastructure_kwh
         net_electricity_ils = net_saved_kwh * tariff_ils_per_kwh
 
-        # Cap displaced spend by actual useful work delivered and zero out unless validated rate > 0
         capped_displaced = (
             min(displaced_equivalent_units, useful_core_hours) if validated_marginal_rate_ils > 0 else 0.0
         )
@@ -455,7 +746,6 @@ class EnergyEngine:
         total_strong = sum(s.eligible_strong_count for s in site_inputs)
         total_unclass = sum(s.unclassified_count for s in site_inputs)
 
-        # Allocate shared monthly infra/displaced/other costs proportionally by site size (counted once across fleet!)
         site_breakdowns: list[SiteFinancialBreakdown] = []
         agg_monthly_fields: dict[str, float] = {
             "off_pc_hours": 0.0,
@@ -530,7 +820,6 @@ class EnergyEngine:
                 for k, v in agg_monthly_fields.items()
             },
         )
-        # Re-normalize exact net_electricity_ils and net_benefit_ils from unrounded site sums
         monthly.net_electricity_ils = round(agg_monthly_fields["net_electricity_ils"], 2)
         monthly.net_benefit_ils = round(agg_monthly_fields["net_benefit_ils"], 2)
 
@@ -630,7 +919,7 @@ class EnergyEngine:
             negative_net_explanation_he=neg_note,
             tariff_note_he=DEFAULT_TARIFF_NOTE_HE,
             disclaimer_he=(
-                "תחזית מודל מתמטי נפרדת מהרצת המעבדה (10 מכולות אינן מוקרנות ליניארית לצי ארגוני). "
+                "תחזית מודל מתמטי נפרדת מהרצת המעבדה (20 מכולות אינן מוקרנות ליניארית לצי ארגוני). "
                 "עמדות חלשות (כיבוי מקומי), עמדות חזקות (תרומת עיבוד) ועמדות מוגנות מחושבות כקבוצות זרות ללא ספירה כפולה."
             ),
         )

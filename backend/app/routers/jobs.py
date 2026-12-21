@@ -54,6 +54,14 @@ async def create_job(
         deadline_sec=req.deadline_sec,
         priority=req.priority,
         power_cap_watts=req.power_cap_watts,
+        data_label=req.data_label,
+        required_cpu_cores=req.required_cpu_cores,
+        required_ram_gb=req.required_ram_gb,
+        required_gpu_count=req.required_gpu_count,
+        required_scratch_gb=req.required_scratch_gb,
+        required_bandwidth_mbps=req.required_bandwidth_mbps,
+        retention_policy=req.retention_policy,
+        custom_items=req.items,
         actor=principal.username,
         actor_role=principal.role,
         allow_queue_when_waiting=True,
@@ -171,6 +179,8 @@ async def complete_chunk(
         node_id=req.node_id,
         attempt_id=req.attempt_id,
         lease_id=req.lease_id,
+        task_type=req.task_type,
+        executor_version=req.executor_version,
         docs_processed=req.docs_processed,
         embedding_dim=req.embedding_dim,
         avg_vector_norm=req.avg_vector_norm,
@@ -180,6 +190,7 @@ async def complete_chunk(
         cold_start=req.cold_start,
         vector_checksum=req.vector_checksum,
         doc_outputs=[d.model_dump() for d in req.doc_outputs],
+        item_outputs=req.item_outputs,
     )
 
 
@@ -197,6 +208,8 @@ async def chunk_preempted(
         chunk_id,
         node_id=req.node_id,
         attempt_id=req.attempt_id,
+        task_type=req.task_type,
+        executor_version=req.executor_version,
         preemption_latency_ms=req.preemption_latency_ms,
         docs_completed_before_preempt=req.docs_completed_before_preempt,
         model_load_ms=req.model_load_ms,
@@ -204,4 +217,5 @@ async def chunk_preempted(
         cold_start=req.cold_start,
         reason=req.reason,
         doc_outputs=[d.model_dump() for d in req.doc_outputs],
+        item_outputs=req.item_outputs,
     )

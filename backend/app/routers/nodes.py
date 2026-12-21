@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -22,8 +24,9 @@ from backend.app.config import settings
 from backend.app.database import get_db
 from backend.app.engines.compute_engine import compute_engine, serialize_node
 from backend.app.engines.energy_engine import energy_engine
+from backend.app.engines.health_engine import health_engine
 from backend.app.engines.policy_engine import policy_engine
-from backend.app.models import Chunk, ComputeOffer, Node, PolicyAudit, utcnow
+from backend.app.models import Chunk, ComputeOffer, LabCommandRequest, Node, PolicyAudit, Site, utcnow
 from backend.app.schemas import NodeHeartbeatRequest, NodePowerRequest, NodeRegisterRequest
 from backend.app.ws_hub import ws_hub
 
@@ -35,6 +38,12 @@ async def apply_node_registration(db: AsyncSession, req: NodeRegisterRequest) ->
     node = await db.get(Node, req.node_id)
     now = utcnow()
     policy_state = await policy_engine.get_state(db)
+    # Reject registrations during controlled lab partition
+    if req.site_id:
+        site = await db.get(Site, req.site_id)
+        if site and site.lab_partitioned:
+            return {"ok": False, "rejected": True, "reason": "SITE_LAB_PARTITIONED"}
+
     if node is None:
         # Unenrolled self-registration CANNOT self-grant compute or shutdown privileges!
         init_state = req.initial_state or "user_active"
@@ -51,9 +60,18 @@ async def apply_node_registration(db: AsyncSession, req: NodeRegisterRequest) ->
             initial_state=init_state,
             policy_group="protected" if req.is_critical else "unclassified",
             hardware_class=req.hardware_class or "unknown",
+            performance_tier=req.performance_tier or "unknown",
+            initial_cohort="protected" if req.is_critical else "unclassified",
+            operational_state="protected" if req.is_critical else "unknown",
+            data_clearance=req.data_clearance or ("restricted" if req.is_critical else "internal"),
+            supported_executors_json=json.dumps(req.supported_executors or []),
+            directory_context_json=json.dumps(req.directory_context, ensure_ascii=False)
+            if req.directory_context is not None
+            else None,
             protection_reason=req.protection_reason or ("CRITICAL_OPERATIONS" if req.is_critical else None),
             policy_version=req.policy_version or "unenrolled",
             boot_session_id=req.boot_session_id,
+            last_seq=0,
             cpu_cores=req.cpu_cores or 4,
             ram_gb=req.ram_gb or 16,
             enforceable_cpu_cores=req.enforceable_cpu_cores or 2.0,
@@ -79,12 +97,21 @@ async def apply_node_registration(db: AsyncSession, req: NodeRegisterRequest) ->
         node.connected = True
         node.connection_state = "connected"
         node.last_heartbeat_at = now
-        if req.boot_session_id:
+        if req.boot_session_id and req.boot_session_id != node.boot_session_id:
             node.boot_session_id = req.boot_session_id
+            node.last_seq = 0
         if req.enforceable_cpu_cores is not None:
             node.enforceable_cpu_cores = req.enforceable_cpu_cores
         if req.enforceable_ram_gb is not None:
             node.enforceable_ram_gb = req.enforceable_ram_gb
+        if req.performance_tier:
+            node.performance_tier = req.performance_tier
+        if req.data_clearance and node.policy_group != "protected":
+            node.data_clearance = req.data_clearance
+        if req.supported_executors is not None and node.policy_group == "compute_only":
+            node.supported_executors_json = json.dumps(req.supported_executors)
+        if req.directory_context is not None:
+            node.directory_context_json = json.dumps(req.directory_context, ensure_ascii=False)
         node.verified_gpu_count = req.verified_gpu_count
         if node.status == "offline":
             node.status = node.initial_state
@@ -114,17 +141,56 @@ async def apply_node_heartbeat(db: AsyncSession, node_id: str, req: NodeHeartbea
 
     now = utcnow()
     policy_state = await policy_engine.get_state(db)
+
+    # Enforce controlled lab partition gate: reject heartbeats while site is partitioned!
+    site = await db.get(Site, node.site_id)
+    if site and site.lab_partitioned:
+        return {
+            "ok": False,
+            "rejected": True,
+            "reason": "SITE_LAB_PARTITIONED",
+            "lab_epoch": compute_engine.lab_epoch,
+            "kill_switch_active": policy_state.kill_switch_active,
+            "pending_commands": [],
+        }
+
+    # Replay & out-of-order protection per boot_session_id + lab_epoch
+    if req.lab_epoch is not None and req.lab_epoch < policy_state.lab_epoch:
+        return {
+            "ok": False,
+            "rejected": True,
+            "reason": "STALE_LAB_EPOCH",
+            "lab_epoch": policy_state.lab_epoch,
+            "kill_switch_active": policy_state.kill_switch_active,
+            "pending_commands": [],
+        }
+    if req.boot_session_id and node.boot_session_id and req.boot_session_id == node.boot_session_id:
+        if req.seq is not None and req.seq <= node.last_seq:
+            return {
+                "ok": False,
+                "rejected": True,
+                "reason": "REPLAYED_OR_OUT_OF_ORDER_SEQ",
+                "lab_epoch": policy_state.lab_epoch,
+                "kill_switch_active": policy_state.kill_switch_active,
+                "pending_commands": [],
+            }
+    elif req.boot_session_id and req.boot_session_id != node.boot_session_id:
+        node.boot_session_id = req.boot_session_id
+        node.last_seq = 0
+
     node.connected = True
     node.connection_state = "connected"
     node.last_heartbeat_at = now
-
     if req.seq is not None and req.seq > node.last_seq:
         node.last_seq = req.seq
-    if req.boot_session_id:
-        node.boot_session_id = req.boot_session_id
 
-    # Protected nodes stay strictly protected regardless of incoming telemetry
-    is_protected = node.policy_group == "protected" or node.is_critical or bool(node.protection_reason)
+    # Protected nodes stay strictly protected regardless of incoming telemetry (OR if protected user session is active!)
+    is_protected = (
+        node.policy_group == "protected"
+        or node.is_critical
+        or bool(node.protection_reason)
+        or req.policy_group == "protected"
+    )
 
     node.cpu_percent = 0.0 if is_protected else req.cpu_percent
     node.ram_percent = 0.0 if is_protected else req.ram_percent
@@ -139,12 +205,28 @@ async def apply_node_heartbeat(db: AsyncSession, node_id: str, req: NodeHeartbea
         node.verified_gpu_count = req.verified_gpu_count
     if req.telemetry_source:
         node.telemetry_source = req.telemetry_source
+    if req.performance_tier:
+        node.performance_tier = req.performance_tier
+    if req.scratch_free_gb is not None and not is_protected:
+        node.scratch_free_gb = float(req.scratch_free_gb)
+    if req.network_speed_mbps is not None and not is_protected:
+        node.network_speed_mbps = float(req.network_speed_mbps)
+    if req.supported_executors is not None and node.policy_group == "compute_only" and not is_protected:
+        node.supported_executors_json = json.dumps(req.supported_executors)
+    if req.hardware_inventory is not None:
+        node.hardware_inventory_json = json.dumps(req.hardware_inventory, ensure_ascii=False)
+    if req.directory_context is not None:
+        node.directory_context_json = json.dumps(req.directory_context, ensure_ascii=False)
     if req.presence_state:
         node.presence_state = "active" if is_protected else req.presence_state
     if req.power_state and not is_protected:
         node.power_state = req.power_state
     if req.execution_state and not is_protected:
         node.execution_state = req.execution_state
+    if req.operational_state:
+        node.operational_state = "protected" if is_protected else req.operational_state
+    if req.energy_saving_substate is not None:
+        node.energy_saving_substate = "none" if is_protected else req.energy_saving_substate
     if req.schedule_confidence_band and not is_protected:
         node.schedule_confidence_band = req.schedule_confidence_band
     if req.forecast_window is not None and not is_protected:
@@ -157,20 +239,29 @@ async def apply_node_heartbeat(db: AsyncSession, node_id: str, req: NodeHeartbea
     if req.local_override_state is not None:
         node.local_override_state = req.local_override_state
 
+    # Ingest 8-check non-invasive health report through persistent Health & Potential Engine!
+    if req.health_report and isinstance(req.health_report, dict):
+        await health_engine.ingest_health_report(db, node, req.health_report)
+    elif req.health_status:
+        node.health_status = "healthy" if is_protected else req.health_status
+
     if req.status and not is_protected:
         if node.status == "offline" or node.active_chunk_id is None:
             node.status = req.status
     elif is_protected:
         node.status = "user_active"
         node.power_state = "on"
+        node.operational_state = "protected"
 
-    # Process local ComputeOffer strictly for eligible compute_only nodes when emergency stop is NOT latched
+    # Process local ComputeOffer strictly for eligible HEALTHY compute_only nodes when E-Stop is NOT latched
     offer_data = req.offer
     if (
         offer_data
         and isinstance(offer_data, dict)
         and not is_protected
         and node.policy_group == "compute_only"
+        and node.health_status != "unhealthy"
+        and node.active_faults_count == 0
         and not policy_state.kill_switch_active
     ):
         oid = str(offer_data.get("offer_id", f"OFR-{node_id}"))
@@ -214,8 +305,8 @@ async def apply_node_heartbeat(db: AsyncSession, node_id: str, req: NodeHeartbea
             existing_ofr.cpu_cores = ofr_cores
             existing_ofr.ram_gb = ofr_ram
             existing_ofr.updated_at = now
-    elif req.offer is None and settings.is_gateway_topology:
-        # Agent did not include an active offer -> clear active offer!
+    elif (req.offer is None or is_protected or node.health_status == "unhealthy") and settings.is_gateway_topology:
+        # Agent did not include an active offer (or became protected/unhealthy) -> clear active offer!
         node.offer_active = False
         node.offer_id = None
         node.offer_expires_at = None
@@ -448,7 +539,7 @@ async def simulate_node_offline(
 @router.post("/{node_id}/simulate/available")
 async def simulate_node_available(
     node_id: str,
-    _principal: AuthPrincipal = Depends(require_lab_operator),
+    principal: AuthPrincipal = Depends(require_lab_operator),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     node = await db.get(Node, node_id)
@@ -457,17 +548,63 @@ async def simulate_node_available(
     if node.policy_group == "protected" or node.is_critical:
         raise HTTPException(status_code=403, detail="לא ניתן לשנות מצב של עמדה מוגנת.")
     now = utcnow()
+    if settings.is_gateway_topology:
+        # Gateway mode (Section 8.1 fix): NEVER fabricate offers in DB! Send command and await agent confirmation.
+        req_id = f"LCMD-{uuid.uuid4().hex[:10].upper()}"
+        cmd = {
+            "command": "LAB_SIMULATE_EVENT",
+            "kind": "set_presence",
+            "request_id": req_id,
+            "presence_state": "idle",
+            "idle_seconds": 2400,
+            "clear_cooldown": True,
+        }
+        db.add(
+            LabCommandRequest(
+                request_id=req_id,
+                site_id=node.site_id,
+                target_node_id=node_id,
+                command_kind="set_presence",
+                payload_json=json.dumps(cmd, ensure_ascii=False),
+                status="requested",
+                actor=principal.username,
+                expires_at=now + timedelta(seconds=15),
+            )
+        )
+        await db.commit()
+        sent = await ws_hub.send_agent_command(node_id, cmd, site_id=node.site_id, prefer_gateway=True)
+        # Brief bounded poll for agent confirmation (up to 3.0s)
+        final_status = "requested" if sent else "rejected"
+        if sent:
+            for _ in range(15):
+                await asyncio.sleep(0.2)
+                db.expire_all()
+                lr = await db.get(LabCommandRequest, req_id)
+                if lr and lr.status in {"applied", "rejected", "timed_out"}:
+                    final_status = lr.status
+                    break
+        await db.refresh(node)
+        return {
+            "ok": final_status in {"applied", "requested"},
+            "request_id": req_id,
+            "command_status": final_status,
+            "agent_confirmed": final_status == "applied",
+            "node": serialize_node(node),
+        }
+
+    # Direct local_native mode compatibility
     node.status = "available"
     node.presence_state = "idle"
     node.power_state = "on"
     node.cooldown_until = None
     node.cpu_percent = 7.0
-    if node.policy_group == "compute_only" and node.hardware_class == "capable":
+    if node.policy_group == "compute_only" and node.hardware_class == "capable" and node.health_status != "unhealthy":
         node.offer_active = True
         node.offer_expires_at = now + timedelta(seconds=settings.offer_ttl_sec)
         node.offered_cpu_cores = node.enforceable_cpu_cores
         node.offered_ram_gb = min(node.enforceable_ram_gb, 1.5)
         node.execution_state = "offering"
+        node.operational_state = "compute_ready"
     node.estimated_watts = energy_engine.calculate_node_watts(
         "available", node.idle_watts, node.load_watts, node.sleep_watts, node.cpu_percent
     )
@@ -478,7 +615,7 @@ async def simulate_node_available(
         node_id,
         {"command": "LAB_SIMULATE_EVENT", "kind": "set_presence", "presence_state": "idle", "idle_seconds": 2400},
         site_id=node.site_id,
-        prefer_gateway=settings.is_gateway_topology,
+        prefer_gateway=False,
     )
     await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
     await compute_engine.dispatch_pending_chunks(db)

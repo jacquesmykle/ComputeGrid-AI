@@ -1,8 +1,8 @@
-# ComputeGrid AI — Local / Single-Host Two-Site Demonstration Stack (Option 3)
+# ComputeGrid AI — Local / Single-Host 20-PC Two-Site Demonstration Stack (Option 3)
 # Strict network isolation:
-#   - `master_net`: Caddy HTTPS proxy, Master FastAPI, PostgreSQL 16, Redis 7, Prometheus, and the 2 Site Gateways.
-#   - `site_a_net` (internal: true): Site A Gateway + 5 Site A endpoint agents (NO direct route to Master!).
-#   - `site_b_net` (internal: true): Site B Gateway + 5 Site B endpoint agents (NO direct route to Master!).
+#   - `master_net`: Caddy HTTPS proxy, Master FastAPI, PostgreSQL 16, Redis 7, Prometheus, source-app, server-agent & 2 Site Gateways.
+#   - `site_a_net` (internal: true): Site A Gateway + 10 Site A endpoint agents (NO direct route to Master!).
+#   - `site_b_net` (internal: true): Site B Gateway + 10 Site B endpoint agents (NO direct route to Master!).
 # Physical OS shutdown/sleep remain HARD-DISABLED (`false`) in all containers.
 
 x-site-a-agent: &site-a-agent
@@ -15,12 +15,15 @@ x-site-a-agent: &site-a-agent
     - site_a_net
   volumes:
     - ./models_cache:/app/models_cache:ro
+    - cg_demo_agent_state:/app/agent_state
   environment: &site-a-agent-env
     SITE_ID: SITE-A
     GATEWAY_URL: http://gateway-site-a:8101
     MODEL_CACHE_DIR: /app/models_cache
+    AGENT_STATE_DIR: /app/agent_state
     LAB_NODES_PATH: /app/config/two_site_inventory.json
     ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:-change-me-local-endpoint-token}"
+    RECLAIM_COOLDOWN_SEC: "300"
     ALLOW_REAL_OS_SLEEP: "false"
     ALLOW_REAL_OS_SHUTDOWN: "false"
     OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
@@ -37,12 +40,15 @@ x-site-b-agent: &site-b-agent
     - site_b_net
   volumes:
     - ./models_cache:/app/models_cache:ro
+    - cg_demo_agent_state:/app/agent_state
   environment: &site-b-agent-env
     SITE_ID: SITE-B
     GATEWAY_URL: http://gateway-site-b:8102
     MODEL_CACHE_DIR: /app/models_cache
+    AGENT_STATE_DIR: /app/agent_state
     LAB_NODES_PATH: /app/config/two_site_inventory.json
     ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:-change-me-local-endpoint-token}"
+    RECLAIM_COOLDOWN_SEC: "300"
     ALLOW_REAL_OS_SLEEP: "false"
     ALLOW_REAL_OS_SHUTDOWN: "false"
     OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
@@ -148,7 +154,10 @@ services:
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}"
       GATEWAY_TOKENS_JSON: "${GATEWAY_TOKENS_JSON:?Set GATEWAY_TOKENS_JSON in .env}"
       ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in .env}"
+      SERVER_AGENT_TOKENS_JSON: "${SERVER_AGENT_TOKENS_JSON:-}"
+      SERVER_AGENT_TOKEN: "${SERVER_AGENT_TOKEN:-}"
       LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-true}"
+      RECLAIM_COOLDOWN_SEC: "300"
       OLLAMA_URL: "${DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}"
       OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen2.5:7b}"
       ALLOW_REAL_OS_SLEEP: "false"
@@ -156,6 +165,50 @@ services:
       OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
       EMBEDDINGS_OUTPUT_DIR: "/app/embeddings_output"
       TWO_SITE_INVENTORY_PATH: "/app/config/two_site_inventory.json"
+    restart: unless-stopped
+
+  source-app:
+    build:
+      context: .
+      dockerfile: Dockerfile.source-app
+    container_name: cg-demo-source-app
+    networks:
+      - master_net
+    ports:
+      - "127.0.0.1:8201:8201"
+    volumes:
+      - cg_demo_source_state:/app/source_state
+    environment:
+      SOURCE_APP_ID: "enterprise-batch-app-01"
+      SOURCE_APP_TOKEN: "${SOURCE_APP_TOKEN:-}"
+      SOURCE_APP_DB_PATH: "/app/source_state/source_app.db"
+      SOURCE_APP_PORT: "8201"
+    restart: unless-stopped
+
+  server-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.server-agent
+    container_name: cg-demo-server-agent
+    depends_on:
+      - backend
+      - source-app
+    networks:
+      - master_net
+    ports:
+      - "127.0.0.1:8202:8202"
+    volumes:
+      - cg_demo_server_agent_state:/app/server_agent_state
+    environment:
+      SERVER_AGENT_ID: "${SERVER_AGENT_ID:-srv-agent-01}"
+      SOURCE_APP_ID: "enterprise-batch-app-01"
+      MASTER_URL: "http://backend:8000"
+      SERVER_AGENT_TOKEN: "${SERVER_AGENT_TOKEN:-}"
+      SOURCE_APP_URL: "http://source-app:8201"
+      SOURCE_APP_TOKEN: "${SOURCE_APP_TOKEN:-}"
+      SERVER_AGENT_STATE_DB: "/app/server_agent_state/server_agent.db"
+      SERVER_AGENT_ALLOWED_SITES: "SITE-A,SITE-B"
+      SERVER_AGENT_PORT: "8202"
     restart: unless-stopped
 
   gateway-site-a:
@@ -175,6 +228,7 @@ services:
       MASTER_URL: "http://backend:8000"
       GATEWAY_TOKEN: "${SITE_A_GATEWAY_TOKEN:?Set SITE_A_GATEWAY_TOKEN in .env}"
       ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in .env}"
+      MAX_SITE_POWER_WATTS: "800"
       LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-true}"
       INVENTORY_PATH: "/app/config/two_site_inventory.json"
     restart: unless-stopped
@@ -196,16 +250,17 @@ services:
       MASTER_URL: "http://backend:8000"
       GATEWAY_TOKEN: "${SITE_B_GATEWAY_TOKEN:?Set SITE_B_GATEWAY_TOKEN in .env}"
       ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in .env}"
+      MAX_SITE_POWER_WATTS: "800"
       LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-true}"
       INVENTORY_PATH: "/app/config/two_site_inventory.json"
     restart: unless-stopped
 
-  # Site A Endpoints (5 isolated containers on site_a_net)
+  # Site A Endpoints (10 isolated containers on site_a_net)
   ws-01:
     <<: *site-a-agent
     container_name: cg-demo-ws-01
-    cpus: "2.0"
-    mem_limit: 2g
+    cpus: "1.5"
+    mem_limit: 1536m
     environment:
       <<: *site-a-agent-env
       NODE_ID: WS-01
@@ -213,17 +268,62 @@ services:
   ws-02:
     <<: *site-a-agent
     container_name: cg-demo-ws-02
-    cpus: "2.0"
-    mem_limit: 2g
+    cpus: "1.5"
+    mem_limit: 1536m
     environment:
       <<: *site-a-agent-env
       NODE_ID: WS-02
 
+  ws-11:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-11
+    cpus: "1.5"
+    mem_limit: 1536m
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-11
+
+  ws-12:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-12
+    cpus: "1.5"
+    mem_limit: 1536m
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-12
+
+  ws-13:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-13
+    cpus: "1.0"
+    mem_limit: 1280m
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-13
+
+  ws-14:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-14
+    cpus: "1.0"
+    mem_limit: 1280m
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-14
+
+  ws-15:
+    <<: *site-a-agent
+    container_name: cg-demo-ws-15
+    cpus: "1.5"
+    mem_limit: 1536m
+    environment:
+      <<: *site-a-agent-env
+      NODE_ID: WS-15
+
   ws-05:
     <<: *site-a-agent
     container_name: cg-demo-ws-05
-    cpus: "1.0"
-    mem_limit: 1536m
+    cpus: "0.5"
+    mem_limit: 512m
     environment:
       <<: *site-a-agent-env
       NODE_ID: WS-05
@@ -232,8 +332,8 @@ services:
   ws-07:
     <<: *site-a-agent
     container_name: cg-demo-ws-07
-    cpus: "1.0"
-    mem_limit: 1536m
+    cpus: "0.5"
+    mem_limit: 512m
     environment:
       <<: *site-a-agent-env
       NODE_ID: WS-07
@@ -242,19 +342,19 @@ services:
   ws-09:
     <<: *site-a-agent
     container_name: cg-demo-ws-09
-    cpus: "1.0"
-    mem_limit: 1536m
+    cpus: "0.5"
+    mem_limit: 512m
     environment:
       <<: *site-a-agent-env
       NODE_ID: WS-09
       ONNX_INTRA_OP_THREADS: "1"
 
-  # Site B Endpoints (5 isolated containers on site_b_net)
+  # Site B Endpoints (10 isolated containers on site_b_net)
   ws-03:
     <<: *site-b-agent
     container_name: cg-demo-ws-03
-    cpus: "2.0"
-    mem_limit: 2g
+    cpus: "1.0"
+    mem_limit: 1280m
     environment:
       <<: *site-b-agent-env
       NODE_ID: WS-03
@@ -262,17 +362,71 @@ services:
   ws-04:
     <<: *site-b-agent
     container_name: cg-demo-ws-04
-    cpus: "2.0"
-    mem_limit: 2g
+    cpus: "1.5"
+    mem_limit: 1536m
     environment:
       <<: *site-b-agent-env
       NODE_ID: WS-04
 
+  ws-10:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-10
+    cpus: "1.5"
+    mem_limit: 1536m
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-10
+
+  ws-16:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-16
+    cpus: "1.5"
+    mem_limit: 1536m
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-16
+
+  ws-17:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-17
+    cpus: "1.5"
+    mem_limit: 1536m
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-17
+
+  ws-18:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-18
+    cpus: "1.0"
+    mem_limit: 1280m
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-18
+
+  ws-19:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-19
+    cpus: "1.5"
+    mem_limit: 1536m
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-19
+
+  ws-20:
+    <<: *site-b-agent
+    container_name: cg-demo-ws-20
+    cpus: "1.0"
+    mem_limit: 1280m
+    environment:
+      <<: *site-b-agent-env
+      NODE_ID: WS-20
+
   ws-06:
     <<: *site-b-agent
     container_name: cg-demo-ws-06
-    cpus: "1.0"
-    mem_limit: 1536m
+    cpus: "0.5"
+    mem_limit: 512m
     environment:
       <<: *site-b-agent-env
       NODE_ID: WS-06
@@ -281,21 +435,12 @@ services:
   ws-08:
     <<: *site-b-agent
     container_name: cg-demo-ws-08
-    cpus: "1.0"
-    mem_limit: 1536m
+    cpus: "0.5"
+    mem_limit: 512m
     environment:
       <<: *site-b-agent-env
       NODE_ID: WS-08
       ONNX_INTRA_OP_THREADS: "1"
-
-  ws-10:
-    <<: *site-b-agent
-    container_name: cg-demo-ws-10
-    cpus: "2.0"
-    mem_limit: 2g
-    environment:
-      <<: *site-b-agent-env
-      NODE_ID: WS-10
 
 networks:
   master_net:
@@ -312,3 +457,6 @@ volumes:
   cg_demo_caddy_data:
   cg_demo_caddy_config:
   cg_demo_embeddings_data:
+  cg_demo_agent_state:
+  cg_demo_source_state:
+  cg_demo_server_agent_state:

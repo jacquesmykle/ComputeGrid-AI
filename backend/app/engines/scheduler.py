@@ -1,20 +1,28 @@
 """Single authoritative deterministic eligibility & site/node ranking engine.
 
-Shared across PolicyEngine, ComputeEngine, AIOrchestrator, direct job APIs, plan estimation,
-replanning, and dispatch so every component enforces the exact same invariants.
+Shared across PolicyEngine, ComputeEngine, AIOrchestrator, direct job APIs, Server Agent demands,
+plan estimation, replanning, and dispatch so every component enforces the exact same invariants.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from backend.app.config import settings
 from backend.app.models import Node, Site, SystemPolicyState, utcnow
+from endpoint_agent.executors import EXECUTOR_CATALOG
 
-# Only allowlisted tasks WITH a real registered executor are accepted.
-# `doc_classification` is intentionally NOT registered until it has a real executor.
-REGISTERED_TASK_EXECUTORS = frozenset({"rag_embeddings"})
+# Versioned allowlist of registered, working executors (doc_classification intentionally remains excluded!)
+REGISTERED_TASK_EXECUTORS = frozenset(EXECUTOR_CATALOG.keys())
+
+CLEARANCE_RANK: dict[str, int] = {
+    "public": 0,
+    "internal": 1,
+    "confidential": 2,
+    "restricted": 3,
+}
 
 
 @dataclass(frozen=True)
@@ -46,18 +54,43 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
 
 def is_task_type_executable(task_type: str) -> tuple[bool, str, str]:
     if task_type in REGISTERED_TASK_EXECUTORS:
-        return True, "TASK_TYPE_ALLOWED", "סוג העבודה מאושר ובעל מנוע ביצוע רשום."
+        spec = EXECUTOR_CATALOG[task_type]
+        return (
+            True,
+            "TASK_TYPE_ALLOWED",
+            f"סוג העבודה '{task_type}' ({spec.executor_version}) מאושר ובעל מנוע ביצוע רשום.",
+        )
     if task_type == "doc_classification":
         return (
             False,
             "NO_REGISTERED_EXECUTOR",
-            "סוג העבודה 'doc_classification' נחסם: אין עדיין מנוע ביצוע אמיתי רשום עבורו.",
+            "סוג העבודה 'doc_classification' נחסם: אין מנוע ביצוע רשום בשם זה (לסיווג טקסט השתמש ב-text_classification).",
         )
     return (
         False,
         "WHITELISTED_TASK_TYPE",
         f"סוג העבודה '{task_type}' אינו מורשה. מותרים רק: {', '.join(sorted(REGISTERED_TASK_EXECUTORS))}.",
     )
+
+
+def effective_allocatable_cores(node: Node) -> float:
+    """Cap allocatable CPU by min(offered, enforceable) minus active reservation (NEVER max()!)."""
+    if node.active_chunk_id is not None:
+        return 0.0
+    if settings.is_gateway_topology:
+        return round(max(0.0, min(node.offered_cpu_cores, node.enforceable_cpu_cores)), 2)
+    base = node.offered_cpu_cores if node.offered_cpu_cores > 0 else node.enforceable_cpu_cores
+    return round(max(0.0, min(base, node.enforceable_cpu_cores)), 2)
+
+
+def effective_allocatable_ram(node: Node) -> float:
+    """Cap allocatable RAM by min(offered, enforceable) minus active reservation."""
+    if node.active_chunk_id is not None:
+        return 0.0
+    if settings.is_gateway_topology:
+        return round(max(0.0, min(node.offered_ram_gb, node.enforceable_ram_gb)), 2)
+    base = node.offered_ram_gb if node.offered_ram_gb > 0 else node.enforceable_ram_gb
+    return round(max(0.0, min(base, node.enforceable_ram_gb)), 2)
 
 
 def evaluate_node_eligibility(
@@ -67,6 +100,12 @@ def evaluate_node_eligibility(
     policy: SystemPolicyState,
     task_type: str = "rag_embeddings",
     allowed_sites: list[str] | None = None,
+    data_label: str = "internal",
+    required_cpu_cores: float = 0.25,
+    required_ram_gb: float = 0.25,
+    required_gpu_count: int = 0,
+    required_scratch_gb: float = 0.1,
+    required_bandwidth_mbps: float = 1.0,
     require_fresh_offer: bool | None = None,
     require_connected: bool | None = None,
     now_utc: datetime | None = None,
@@ -86,6 +125,16 @@ def evaluate_node_eligibility(
     if not ok_task:
         return EligibilityResult(False, task_code, task_he, node.site_id, node.node_id)
 
+    # Explicit empty site intersection denies (distinct from None = valid unrestricted default!)
+    if allowed_sites is not None and len(allowed_sites) == 0:
+        return EligibilityResult(
+            False,
+            "EMPTY_SITE_POLICY_INTERSECTION",
+            "מדיניות האתרים המורשים ריקה (חיתוך ריק) — ההרצה נדחית.",
+            node.site_id,
+            node.node_id,
+        )
+
     # 1. Protected & critical nodes are strictly forbidden
     if node.is_critical:
         return EligibilityResult(
@@ -104,7 +153,7 @@ def evaluate_node_eligibility(
             node.node_id,
         )
 
-    # 2. Policy group & hardware class separation
+    # 2. Policy group, health & hardware class separation
     if node.policy_group == "energy_only":
         return EligibilityResult(
             False,
@@ -129,9 +178,17 @@ def evaluate_node_eligibility(
             node.site_id,
             node.node_id,
         )
+    if node.health_status == "unhealthy" or node.active_faults_count > 0:
+        return EligibilityResult(
+            False,
+            "NODE_UNHEALTHY",
+            f"לעמדה {node.node_id} יש תקלת תקינות פתוחה ({node.active_faults_count} תקלות) — חסומה עד תיקון ובדיקה מחדש.",
+            node.site_id,
+            node.node_id,
+        )
 
-    # 3. Data locality / allowed sites boundary
-    if allowed_sites and node.site_id not in allowed_sites:
+    # 3. Data locality, clearance & workload allowlist boundaries
+    if allowed_sites is not None and node.site_id not in allowed_sites:
         return EligibilityResult(
             False,
             "SITE_LOCALITY_RESTRICTED",
@@ -139,14 +196,43 @@ def evaluate_node_eligibility(
             node.site_id,
             node.node_id,
         )
+    if data_label not in CLEARANCE_RANK or data_label == "restricted":
+        return EligibilityResult(
+            False,
+            "DATA_CLEARANCE_DENIED",
+            f"סיווג המידע '{data_label}' אסור להעברה לעמדות קצה.",
+            node.site_id,
+            node.node_id,
+        )
+    node_clear = node.data_clearance if node.data_clearance in CLEARANCE_RANK else "internal"
+    if CLEARANCE_RANK[data_label] > CLEARANCE_RANK[node_clear]:
+        return EligibilityResult(
+            False,
+            "NODE_CLEARANCE_INSUFFICIENT",
+            f"סיווג העמדה {node.node_id} ({node_clear}) נמוך מסיווג המשימה ({data_label}).",
+            node.site_id,
+            node.node_id,
+        )
+    try:
+        node_execs = set(json.loads(node.supported_executors_json or '["rag_embeddings"]'))
+    except Exception:
+        node_execs = {"rag_embeddings"}
+    if task_type not in node_execs:
+        return EligibilityResult(
+            False,
+            "EXECUTOR_NOT_SUPPORTED_ON_NODE",
+            f"העמדה {node.node_id} אינה מצהירה על מנוע ביצוע תואם עבור '{task_type}'.",
+            node.site_id,
+            node.node_id,
+        )
 
     # 4. Gateway & heartbeat freshness
     if gateway_mode:
-        if site is None or not site.gateway_connected:
+        if site is None or not site.gateway_connected or site.lab_partitioned:
             return EligibilityResult(
                 False,
                 "SITE_GATEWAY_DISCONNECTED",
-                f"שער האתר {node.site_id} מנותק או לא מאומת.",
+                f"שער האתר {node.site_id} מנותק או בניתוק מעבדה מבוקר.",
                 node.site_id,
                 node.node_id,
             )
@@ -175,7 +261,10 @@ def evaluate_node_eligibility(
             )
 
     # 5. Power & Presence safety
-    if node.power_state in {"simulated_off", "confirmed_off", "shutdown_pending"} or node.status == "sleep":
+    if (
+        node.power_state in {"simulated_sleep", "simulated_off", "confirmed_off", "shutdown_pending"}
+        or node.status == "sleep"
+    ):
         return EligibilityResult(
             False,
             "NODE_NOT_POWERED_ON",
@@ -218,12 +307,54 @@ def evaluate_node_eligibility(
                 node.node_id,
             )
 
-    # 7. Per-node concurrency & CPU headroom
+    # 7. Atomic resource bounds: CPU, RAM, scratch, bandwidth, VERIFIED GPU (never modeled GPU!) & concurrency
     if node.active_chunk_id is not None and policy.max_concurrent_chunks_per_node <= 1:
         return EligibilityResult(
             False,
             "CONCURRENCY_CAP_EXCEEDED",
             f"העמדה {node.node_id} כבר מבצעת מקטע פעיל.",
+            node.site_id,
+            node.node_id,
+        )
+    if required_gpu_count > 0 and node.verified_gpu_count < required_gpu_count:
+        return EligibilityResult(
+            False,
+            "NO_VERIFIED_GPU",
+            f"המשימה דורשת {required_gpu_count} GPU מאומתים, אך ל-{node.node_id} יש {node.verified_gpu_count} מאומתים.",
+            node.site_id,
+            node.node_id,
+        )
+    alloc_cores = effective_allocatable_cores(node)
+    alloc_ram = effective_allocatable_ram(node)
+    if alloc_cores < required_cpu_cores:
+        return EligibilityResult(
+            False,
+            "INSUFFICIENT_ALLOCATABLE_CPU",
+            f"קיבולת ה-CPU הזמינה ב-{node.node_id} ({alloc_cores}) קטנה מהנדרש ({required_cpu_cores}).",
+            node.site_id,
+            node.node_id,
+        )
+    if alloc_ram < required_ram_gb:
+        return EligibilityResult(
+            False,
+            "INSUFFICIENT_ALLOCATABLE_RAM",
+            f"זיכרון ה-RAM הזמין ב-{node.node_id} ({alloc_ram} GiB) קטן מהנדרש ({required_ram_gb} GiB).",
+            node.site_id,
+            node.node_id,
+        )
+    if node.scratch_free_gb < required_scratch_gb:
+        return EligibilityResult(
+            False,
+            "INSUFFICIENT_SCRATCH_SPACE",
+            f"שטח Scratch פנוי ב-{node.node_id} ({node.scratch_free_gb} GiB) קטן מהנדרש ({required_scratch_gb} GiB).",
+            node.site_id,
+            node.node_id,
+        )
+    if site is not None and site.max_bandwidth_mbps < required_bandwidth_mbps:
+        return EligibilityResult(
+            False,
+            "SITE_BANDWIDTH_EXCEEDED",
+            f"רוחב הפס באתר {node.site_id} אינו מספיק למשימה.",
             node.site_id,
             node.node_id,
         )
@@ -260,23 +391,33 @@ def select_and_rank_targets(
     task_type: str = "rag_embeddings",
     allowed_sites: list[str] | None = None,
     candidate_node_ids: list[str] | None = None,
+    data_label: str = "internal",
+    required_cpu_cores: float = 0.25,
+    required_ram_gb: float = 0.25,
+    required_gpu_count: int = 0,
+    required_scratch_gb: float = 0.1,
+    required_bandwidth_mbps: float = 1.0,
     job_power_cap_watts: float | None = None,
     require_fresh_offer: bool | None = None,
     require_connected: bool | None = None,
     now_utc: datetime | None = None,
 ) -> PlacementPlan:
-    """Rank eligible sites and nodes deterministically while strictly enforcing fleet & site power caps.
-
-    If unavoidable baseline power exceeds the active cap, returns cap_shortfall=True and pauses
-    compute — NEVER sleeps a workstation to satisfy a cap!
-    """
+    """Rank eligible sites and nodes deterministically while enforcing offers, resources & power caps atomically."""
     now = now_utc or utcnow()
     eff_fleet_cap = compute_strictest_power_cap(
         policy_cap=policy.max_cluster_power_watts,
         job_cap=job_power_cap_watts,
     )
 
-    # Calculate unavoidable baseline wattage of live non-offline machines
+    if allowed_sites is not None and len(allowed_sites) == 0:
+        return PlacementPlan(
+            selected_nodes=[],
+            selected_sites=[],
+            effective_power_cap_watts=eff_fleet_cap,
+            waiting_reason_code="EMPTY_SITE_POLICY_INTERSECTION",
+            waiting_reason_he="חיתוך האתרים המורשים ריק — המשימה נדחתה ללא העברת נתונים.",
+        )
+
     current_fleet_watts = sum(
         n.estimated_watts for n in all_nodes if n.status not in {"offline", "error"} and n.connection_state != "offline"
     )
@@ -296,7 +437,7 @@ def select_and_rank_targets(
 
     eligible_nodes: list[Node] = []
     rejected: dict[str, str] = {}
-    cand_set = set(candidate_node_ids) if candidate_node_ids else None
+    cand_set = set(candidate_node_ids) if candidate_node_ids is not None else None
 
     for node in all_nodes:
         if cand_set is not None and node.node_id not in cand_set:
@@ -308,6 +449,12 @@ def select_and_rank_targets(
             policy=policy,
             task_type=task_type,
             allowed_sites=allowed_sites,
+            data_label=data_label,
+            required_cpu_cores=required_cpu_cores,
+            required_ram_gb=required_ram_gb,
+            required_gpu_count=required_gpu_count,
+            required_scratch_gb=required_scratch_gb,
+            required_bandwidth_mbps=required_bandwidth_mbps,
             require_fresh_offer=require_fresh_offer,
             require_connected=require_connected,
             now_utc=now,
@@ -318,18 +465,26 @@ def select_and_rank_targets(
             rejected[node.node_id] = ev.reason_code
 
     if not eligible_nodes:
-        # Derive clearest aggregate waiting reason
         if allowed_sites and all(
-            (sites_by_id.get(sid) is None or not sites_by_id[sid].gateway_connected) for sid in allowed_sites
+            (sites_by_id.get(sid) is None or not sites_by_id[sid].gateway_connected or sites_by_id[sid].lab_partitioned)
+            for sid in allowed_sites
         ):
             code = "ALLOWED_SITE_OFFLINE"
             he = f"האתר המורשה ({', '.join(allowed_sites)}) אינו מחובר כעת — המשימה ממתינה לחיבור מחדש בהתאם לכללי מיקום מידע."
+        elif any(r == "DATA_CLEARANCE_DENIED" for r in rejected.values()) or any(
+            r == "NODE_CLEARANCE_INSUFFICIENT" for r in rejected.values()
+        ):
+            code = "DATA_CLEARANCE_DENIED"
+            he = f"אין עמדות כשירות בעלות סיווג מידע מתאים ({data_label})."
+        elif any(r == "NO_VERIFIED_GPU" for r in rejected.values()):
+            code = "NO_VERIFIED_GPU"
+            he = "המשימה דורשת GPU מאומת ואין עמדות בעלות GPU מאומת בצי."
         elif any(r == "NO_FRESH_OFFER" for r in rejected.values()):
             code = "WAITING_FOR_FRESH_OFFERS"
             he = "ממתין להצעות עיבוד עדכניות מעמדות כשירות."
         else:
             code = "NO_ELIGIBLE_NODES"
-            he = "אין כעת עמדות כשירות העומדות במדיניות, בנוכחות ובתקציב ההספק."
+            he = "אין כעת עמדות כשירות העומדות במדיניות, בתקינות, בנוכחות ובתקציב ההספק."
         return PlacementPlan(
             selected_nodes=[],
             selected_sites=[],
@@ -339,16 +494,15 @@ def select_and_rank_targets(
             waiting_reason_he=he,
         )
 
-    # Group eligible nodes by site and rank sites by spare capacity & link cost
+    # Group eligible nodes by site and rank sites by ACTUAL allocatable spare capacity (min, NOT max!) & link cost
     nodes_by_site: dict[str, list[Node]] = {}
     for n in eligible_nodes:
         nodes_by_site.setdefault(n.site_id, []).append(n)
 
     def _site_sort_key(sid: str) -> tuple[float, float, str]:
         s = sites_by_id.get(sid)
-        spare_cores = sum(max(n.offered_cpu_cores, n.enforceable_cpu_cores) for n in nodes_by_site[sid])
+        spare_cores = sum(effective_allocatable_cores(n) for n in nodes_by_site[sid])
         link_cost = s.link_cost_score if s else 1.0
-        # Higher spare capacity and lower link cost win; stable tie-break on site_id
         return (-spare_cores, link_cost, sid)
 
     ranked_sites = sorted(nodes_by_site.keys(), key=_site_sort_key)
@@ -364,7 +518,6 @@ def select_and_rank_targets(
         headroom = max(0.0, 100.0 - n.cpu_percent)
         return (-inc_eff, -dps, -headroom, n.node_id)
 
-    # Interleave across ranked sites so multi-site jobs naturally utilize both healthy sites while honoring site & fleet caps
     site_queues = {sid: sorted(nodes_by_site[sid], key=_node_sort_key) for sid in ranked_sites}
     site_current_watts = {
         sid: sum(
@@ -419,6 +572,18 @@ def select_and_rank_targets(
                 f"לא ניתן להקצות עמדת עיבוד נוספת מבלי לחרוג ממגבלת ההספק ({eff_fleet_cap:.0f}W; "
                 f"הספק נוכחי {current_fleet_watts:.0f}W)."
             ),
+        )
+
+    if not selected:
+        return PlacementPlan(
+            selected_nodes=[],
+            selected_sites=[],
+            rejected_reasons=rejected,
+            cap_shortfall=True,
+            unavoidable_baseline_watts=round(current_fleet_watts, 1),
+            effective_power_cap_watts=eff_fleet_cap,
+            waiting_reason_code="SITE_POWER_CAP_EXCEEDED",
+            waiting_reason_he="תקציב ההספק באתרים הזמינים אינו מאפשר הקצאת עמדת עיבוד נוספת כעת.",
         )
 
     return PlacementPlan(

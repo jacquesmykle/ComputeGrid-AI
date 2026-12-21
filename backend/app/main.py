@@ -29,11 +29,32 @@ from backend.app.database import async_session_factory, get_db, init_db
 from backend.app.engines.benchmark_engine import benchmark_engine
 from backend.app.engines.compute_engine import compute_engine, serialize_job, serialize_node, serialize_site
 from backend.app.engines.energy_engine import energy_engine
+from backend.app.engines.health_engine import health_engine
 from backend.app.engines.policy_engine import policy_engine, serialize_policy_state
-from backend.app.metrics import GATEWAY_BYTES_TOTAL, GATEWAY_RECONNECTS_TOTAL, SITE_GATEWAY_UP, render_metrics_text
-from backend.app.models import AgentLog, ComputeOffer, EnergySnapshot, Job, Node, PolicyAudit, Site, utcnow
+from backend.app.metrics import (
+    GATEWAY_BYTES_TOTAL,
+    GATEWAY_RECONNECTS_TOTAL,
+    GATEWAY_RELAYED_ACTIVE_OFFERS,
+    GATEWAY_RELAYED_BUFFERED_EVENTS,
+    GATEWAY_RELAYED_CONNECTED_AGENTS,
+    GATEWAY_RELAYED_DROPPED_EXPIRED,
+    GATEWAY_RELAYED_PARTITIONED,
+    SITE_GATEWAY_UP,
+    render_metrics_text,
+)
+from backend.app.models import (
+    AgentLog,
+    ComputeOffer,
+    EnergySnapshot,
+    Job,
+    LabCommandRequest,
+    Node,
+    PolicyAudit,
+    Site,
+    utcnow,
+)
 from backend.app.outbox import outbox_dispatcher
-from backend.app.routers import agent, auth, energy, jobs, lab, nodes, policy, sites
+from backend.app.routers import agent, auth, energy, jobs, lab, nodes, policy, server_agent, sites, v2
 from backend.app.routers.nodes import apply_node_heartbeat, apply_node_registration
 from backend.app.schemas import (
     AgentLogOut,
@@ -61,6 +82,7 @@ async def _background_monitor_loop(stop_event: asyncio.Event) -> None:
                 await compute_engine.check_heartbeats(session)
                 await compute_engine.dispatch_pending_chunks(session)
                 await energy_engine.record_snapshot(session)
+                await health_engine.get_fleet_summary(session, site_id="ALL")
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -150,6 +172,8 @@ app.include_router(jobs.router)
 app.include_router(agent.router)
 app.include_router(energy.router)
 app.include_router(policy.router)
+app.include_router(v2.router)
+app.include_router(server_agent.router)
 
 
 @app.get("/metrics")
@@ -285,6 +309,26 @@ async def _handle_gateway_frame(session: AsyncSession, site_id: str, frame: dict
     now = utcnow()
 
     site = await session.get(Site, site_id)
+    # Management poll while partitioned: keep WSS open for LAB_PARTITION(active=False) WITHOUT marking site connected!
+    if ftype == "gateway_mgmt_poll":
+        GATEWAY_RELAYED_PARTITIONED.labels(site_id=site_id).set(1 if (site and site.lab_partitioned) else 0)
+        return
+
+    # Section 8.2 fix: drop ALL ordinary upstream frames while controlled lab partition is active!
+    if site is not None and site.lab_partitioned:
+        GATEWAY_RELAYED_PARTITIONED.labels(site_id=site_id).set(1)
+        return
+
+    # Gateway-level boot_session_id + monotonic sequence replay rejection
+    gw_boot = str(frame.get("boot_session_id", "") or "")
+    gw_seq = frame.get("seq")
+    if site is not None and gw_boot and ftype != "gateway_hello":
+        if site.gateway_boot_session_id and gw_boot == site.gateway_boot_session_id:
+            if isinstance(gw_seq, int) and gw_seq <= site.last_gateway_seq:
+                return
+            if isinstance(gw_seq, int):
+                site.last_gateway_seq = gw_seq
+
     if site is None:
         site = Site(
             site_id=site_id,
@@ -292,7 +336,10 @@ async def _handle_gateway_frame(session: AsyncSession, site_id: str, frame: dict
             gateway_connected=True,
             gateway_last_seen_at=now,
             gateway_protocol_version=str(frame.get("protocol_version", "2.0")),
+            gateway_boot_session_id=gw_boot or None,
+            last_gateway_seq=int(gw_seq) if isinstance(gw_seq, int) else 0,
             status="connected",
+            lab_partitioned=False,
         )
         session.add(site)
     else:
@@ -305,9 +352,11 @@ async def _handle_gateway_frame(session: AsyncSession, site_id: str, frame: dict
         site.status = "connected"
         site.updated_at = now
     SITE_GATEWAY_UP.labels(site_id=site_id).set(1)
+    GATEWAY_RELAYED_PARTITIONED.labels(site_id=site_id).set(0)
 
     if ftype == "gateway_hello":
-        site.gateway_boot_session_id = str(frame.get("boot_session_id", ""))
+        site.gateway_boot_session_id = gw_boot
+        site.last_gateway_seq = int(gw_seq) if isinstance(gw_seq, int) else 0
         if payload.get("max_power_watts"):
             site.max_power_watts = float(payload["max_power_watts"])
         await session.commit()
@@ -335,8 +384,21 @@ async def _handle_gateway_frame(session: AsyncSession, site_id: str, frame: dict
         await session.commit()
         return
 
+    if ftype == "gateway_metrics":
+        site.gateway_metrics_json = json.dumps(payload, ensure_ascii=False)
+        GATEWAY_RELAYED_CONNECTED_AGENTS.labels(site_id=site_id).set(int(payload.get("connected_agents", 0)))
+        GATEWAY_RELAYED_ACTIVE_OFFERS.labels(site_id=site_id).set(int(payload.get("active_offers", 0)))
+        GATEWAY_RELAYED_BUFFERED_EVENTS.labels(site_id=site_id).set(int(payload.get("buffered_events", 0)))
+        GATEWAY_RELAYED_DROPPED_EXPIRED.labels(site_id=site_id).set(int(payload.get("dropped_expired_events", 0)))
+        GATEWAY_RELAYED_PARTITIONED.labels(site_id=site_id).set(1 if payload.get("partitioned") else 0)
+        await session.commit()
+        return
+
     if ftype == "agent_register" and node_id:
-        await apply_node_registration(session, NodeRegisterRequest(**{**payload, "site_id": site_id}))
+        reg_fields = {k: v for k, v in payload.items() if k in NodeRegisterRequest.model_fields}
+        reg_fields["node_id"] = str(node_id)
+        reg_fields["site_id"] = site_id
+        await apply_node_registration(session, NodeRegisterRequest(**reg_fields))
         return
 
     if ftype == "agent_heartbeat" and node_id:
@@ -345,6 +407,44 @@ async def _handle_gateway_frame(session: AsyncSession, site_id: str, frame: dict
         hb_fields.setdefault("cpu_percent", 0.0)
         hb_fields.setdefault("ram_percent", 0.0)
         await apply_node_heartbeat(session, str(node_id), NodeHeartbeatRequest(**hb_fields))
+        return
+
+    if ftype == "health_report" and node_id:
+        node = await session.get(Node, str(node_id))
+        hrep = payload.get("health_report")
+        if node and node.site_id == site_id and isinstance(hrep, dict):
+            await health_engine.ingest_health_report(session, node, hrep)
+            if payload.get("operational_state"):
+                node.operational_state = (
+                    "protected"
+                    if (node.policy_group == "protected" or node.is_critical)
+                    else str(payload["operational_state"])
+                )
+            ofr = payload.get("offer")
+            if isinstance(ofr, dict) and node.health_status != "unhealthy" and node.policy_group == "compute_only":
+                hb_req = NodeHeartbeatRequest(
+                    cpu_percent=node.cpu_percent,
+                    ram_percent=node.ram_percent,
+                    site_id=site_id,
+                    offer=ofr,
+                    operational_state=node.operational_state,
+                )
+                await apply_node_heartbeat(session, str(node_id), hb_req)
+            else:
+                await session.commit()
+                await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
+        return
+
+    if ftype == "lab_command_ack":
+        req_id = str(payload.get("request_id", ""))
+        if req_id:
+            lr = await session.get(LabCommandRequest, req_id)
+            if lr is not None:
+                lr.status = str(payload.get("status", "applied"))
+                lr.reason_he = str(payload.get("reason_he", "")) or lr.reason_he
+                lr.response_json = json.dumps(payload, ensure_ascii=False)
+                lr.updated_at = now
+                await session.commit()
         return
 
     if ftype == "offer_withdraw" and node_id:
@@ -388,6 +488,8 @@ async def _handle_gateway_frame(session: AsyncSession, site_id: str, frame: dict
             node_id=str(node_id or payload.get("node_id", "")),
             attempt_id=payload.get("attempt_id"),
             lease_id=payload.get("lease_id"),
+            task_type=payload.get("task_type"),
+            executor_version=payload.get("executor_version"),
             docs_processed=int(payload.get("docs_processed", 0)),
             embedding_dim=int(payload.get("embedding_dim", 384)),
             avg_vector_norm=float(payload.get("avg_vector_norm", 1.0)),
@@ -397,6 +499,7 @@ async def _handle_gateway_frame(session: AsyncSession, site_id: str, frame: dict
             cold_start=bool(payload.get("cold_start", False)),
             vector_checksum=payload.get("vector_checksum"),
             doc_outputs=payload.get("doc_outputs") or [],
+            item_outputs=payload.get("item_outputs") or [],
         )
         return
 
@@ -407,6 +510,8 @@ async def _handle_gateway_frame(session: AsyncSession, site_id: str, frame: dict
             str(payload["chunk_id"]),
             node_id=str(node_id or payload.get("node_id", "")),
             attempt_id=payload.get("attempt_id"),
+            task_type=payload.get("task_type"),
+            executor_version=payload.get("executor_version"),
             preemption_latency_ms=float(payload.get("preemption_latency_ms", 0.0)),
             docs_completed_before_preempt=int(payload.get("docs_completed_before_preempt", 0)),
             model_load_ms=float(payload.get("model_load_ms", 0.0)),
@@ -414,6 +519,7 @@ async def _handle_gateway_frame(session: AsyncSession, site_id: str, frame: dict
             cold_start=bool(payload.get("cold_start", False)),
             reason=str(payload.get("reason", "LOCAL_STOP")),
             doc_outputs=payload.get("doc_outputs") or [],
+            item_outputs=payload.get("item_outputs") or [],
         )
         return
 

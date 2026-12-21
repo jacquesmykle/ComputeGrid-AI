@@ -1,9 +1,11 @@
 # ComputeGrid AI — Production Master VM Compose (Target VM 1: existing 192.168.2.210)
 # Preserves:
 #   - https://192-168-2-210.sslip.io/ (Caddy TCP 443 + 80 -> 443)
-#   - Existing Docker volumes `cg_caddy_data`, `cg_caddy_config`, and `cg_sqlite_data` (read-only backup mount)
+#   - All 7 existing Docker volumes (`cg_caddy_data`, `cg_caddy_config`, `cg_sqlite_data`, `cg_pg_data`,
+#     `cg_redis_data`, `cg_prometheus_data`, `cg_embeddings_data`)
 #   - Host Ollama service (`http://host.docker.internal:11434`, qwen2.5:7b)
-# Runs Master FastAPI Control Plane + PostgreSQL 16 + Redis 7 + internal-only Prometheus (`127.0.0.1:9090`).
+# Runs Master FastAPI Control Plane + PostgreSQL 16 + Redis 7 + internal-only Prometheus (`127.0.0.1:9090`)
+# + isolated synthetic `source-app` (`127.0.0.1:8201`) + application-side `server-agent` (`127.0.0.1:8202`).
 # Site A (`cg-site-a`) and Site B (`cg-site-b`) connect outbound over WSS to `https://192-168-2-210.sslip.io/ws/gateway/{site_id}`.
 
 services:
@@ -100,7 +102,10 @@ services:
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env.master}"
       GATEWAY_TOKENS_JSON: "${GATEWAY_TOKENS_JSON:?Set GATEWAY_TOKENS_JSON in .env.master}"
       ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in .env.master}"
-      LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-true}"
+      SERVER_AGENT_TOKENS_JSON: "${SERVER_AGENT_TOKENS_JSON:-}"
+      SERVER_AGENT_TOKEN: "${SERVER_AGENT_TOKEN:-}"
+      LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-false}"
+      RECLAIM_COOLDOWN_SEC: "${RECLAIM_COOLDOWN_SEC:-300}"
       OLLAMA_URL: "${DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}"
       OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen2.5:7b}"
       OLLAMA_TIMEOUT_SEC: "${OLLAMA_TIMEOUT_SEC:-60.0}"
@@ -116,6 +121,50 @@ services:
       TWO_SITE_INVENTORY_PATH: "/app/config/two_site_inventory.json"
     restart: unless-stopped
 
+  source-app:
+    image: "ghcr.io/${GHCR_OWNER:-jacquesmykle}/computegrid-source-app:${IMAGE_TAG:-latest}"
+    build:
+      context: .
+      dockerfile: Dockerfile.source-app
+    container_name: cg-source-app
+    ports:
+      - "127.0.0.1:8201:8201"
+    volumes:
+      - cg_source_state:/app/source_state
+      - ./models_cache:/app/models_cache:ro
+    environment:
+      SOURCE_APP_ID: "enterprise-batch-app-01"
+      SOURCE_APP_TOKEN: "${SOURCE_APP_TOKEN:-}"
+      SOURCE_APP_DB_PATH: "/app/source_state/source_app.db"
+      SOURCE_APP_PORT: "8201"
+    restart: unless-stopped
+
+  server-agent:
+    image: "ghcr.io/${GHCR_OWNER:-jacquesmykle}/computegrid-server-agent:${IMAGE_TAG:-latest}"
+    build:
+      context: .
+      dockerfile: Dockerfile.server-agent
+    container_name: cg-server-agent
+    depends_on:
+      - backend
+      - source-app
+    ports:
+      - "127.0.0.1:8202:8202"
+    volumes:
+      - cg_server_agent_state:/app/server_agent_state
+    environment:
+      SERVER_AGENT_ID: "${SERVER_AGENT_ID:-srv-agent-01}"
+      SOURCE_APP_ID: "enterprise-batch-app-01"
+      MASTER_URL: "http://backend:8000"
+      SERVER_AGENT_TOKEN: "${SERVER_AGENT_TOKEN:-}"
+      SOURCE_APP_URL: "http://source-app:8201"
+      SOURCE_APP_TOKEN: "${SOURCE_APP_TOKEN:-}"
+      SERVER_AGENT_STATE_DB: "/app/server_agent_state/server_agent.db"
+      SERVER_AGENT_ALLOWED_SITES: "${SERVER_AGENT_ALLOWED_SITES:-SITE-A,SITE-B}"
+      SERVER_AGENT_POLL_SEC: "${SERVER_AGENT_POLL_SEC:-3.0}"
+      SERVER_AGENT_PORT: "8202"
+    restart: unless-stopped
+
 volumes:
   cg_sqlite_data:
   cg_caddy_data:
@@ -124,3 +173,5 @@ volumes:
   cg_redis_data:
   cg_prometheus_data:
   cg_embeddings_data:
+  cg_source_state:
+  cg_server_agent_state:
