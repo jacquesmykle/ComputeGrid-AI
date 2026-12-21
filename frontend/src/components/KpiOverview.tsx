@@ -13,16 +13,27 @@ import {
   Loader2,
   Play,
   Plus,
+  Radio,
   ShieldAlert,
   Workflow,
   XCircle,
   Zap,
 } from "lucide-react";
 import type { NavTab } from "../App";
-import type { AgentLogEntry, EnergySnapshot, JobInfo, NodeInfo, PolicySettings } from "../types";
+import type {
+  AgentLogEntry,
+  EnergySnapshot,
+  JobInfo,
+  NodeInfo,
+  PersistedAccounting,
+  PolicySettings,
+  SiteInfo,
+} from "../types";
 import { formatTimeLtr } from "../types";
 import {
+  nodeDisplayState,
   renderMixedHebrew,
+  siteLabelHe,
   summarizeDecision,
   topologyLabelHe,
 } from "../utils/hebrewFormat";
@@ -32,12 +43,17 @@ import { PowerChart } from "./ui/PowerChart";
 
 interface KpiOverviewProps {
   nodes: NodeInfo[];
+  sites: SiteInfo[];
+  siteScope: string;
+  onChangeSiteScope: (scope: string) => void;
   jobs: JobInfo[];
   energySnapshots: EnergySnapshot[];
+  accounting: PersistedAccounting | null;
   agentLogs: AgentLogEntry[];
   policy: PolicySettings;
   deploymentTopology: string;
   topologyDisclosureHe: string;
+  canOperate: boolean;
   onOpenNewJob: () => void;
   onNavigate: (tab: NavTab) => void;
   onSelectJob: (job: JobInfo) => void;
@@ -50,38 +66,9 @@ function eventIcon(entry: AgentLogEntry) {
   if (t.includes("POWER") || t.includes("ENERGY")) return Zap;
   if (t.includes("COMPLETED")) return Check;
   if (t.includes("PLAN_CREATED") || t.includes("PLAN_SUMMARY") || t.includes("GOAL")) return Play;
-  if (t.includes("REPLAN") || t.includes("USER_RETURN") || t.includes("OFFLINE")) return Workflow;
+  if (t.includes("REPLAN") || t.includes("USER_RETURN") || t.includes("OFFLINE") || t.includes("SITE"))
+    return Workflow;
   return FileText;
-}
-
-function statusRank(status: NodeInfo["status"]): number {
-  switch (status) {
-    case "processing":
-      return 0;
-    case "available":
-      return 1;
-    case "user_active":
-      return 2;
-    case "sleep":
-      return 3;
-    default:
-      return 4;
-  }
-}
-
-function stripColorClass(status: NodeInfo["status"]): string {
-  switch (status) {
-    case "processing":
-      return "blue";
-    case "available":
-      return "ok";
-    case "user_active":
-      return "busy";
-    case "sleep":
-      return "idle";
-    default:
-      return "bad";
-  }
 }
 
 function JobStatusCell({ status }: { status: JobInfo["status"] }) {
@@ -119,12 +106,17 @@ function JobStatusCell({ status }: { status: JobInfo["status"] }) {
 
 export const KpiOverview: React.FC<KpiOverviewProps> = ({
   nodes,
+  sites,
+  siteScope,
+  onChangeSiteScope,
   jobs,
   energySnapshots,
+  accounting,
   agentLogs,
   policy,
   deploymentTopology,
   topologyDisclosureHe,
+  canOperate,
   onOpenNewJob,
   onNavigate,
   onSelectJob,
@@ -132,17 +124,26 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
 }) => {
   const totalNodes = nodes.length;
   const connectedNodes = nodes.filter((n) => n.connected).length;
-  const processingNodes = nodes.filter((n) => n.status === "processing").length;
-  const availableNodes = nodes.filter((n) => n.status === "available").length;
-  const userActiveNodes = nodes.filter((n) => n.status === "user_active").length;
-  const sleepNodes = nodes.filter((n) => n.status === "sleep").length;
-  const offlineNodes = nodes.filter((n) => n.status === "offline" || n.status === "error").length;
 
-  const freeCores = nodes
-    .filter((n) => n.status === "available")
-    .reduce((sum, n) => sum + n.cpu_cores, 0);
+  // Non-overlapping operational state counts across the selected scope
+  const stateBuckets = {
+    processing: 0,
+    available: 0,
+    shutdown_pending: 0,
+    user_active: 0,
+    protected: 0,
+    simulated_off: 0,
+    offline: 0,
+  };
+  for (const n of nodes) {
+    const k = nodeDisplayState(n).key;
+    stateBuckets[k] += 1;
+  }
 
-  const availableGpus = nodes.filter((n) => n.status === "available" && Boolean(n.gpu_profile)).length;
+  const offeredCores = nodes
+    .filter((n) => n.offer_active && n.connected && n.policy_group === "compute_only")
+    .reduce((sum, n) => sum + (n.offered_cpu_cores || n.enforceable_cpu_cores || 0), 0);
+  const verifiedGpus = nodes.reduce((sum, n) => sum + (n.verified_gpu_count || 0), 0);
 
   const latestSnap = energySnapshots[energySnapshots.length - 1];
   const actualWatts =
@@ -157,58 +158,109 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
 
   const wattsDelta = baselineWatts - actualWatts;
   const savingsPct = baselineWatts > 0 ? (wattsDelta / baselineWatts) * 100 : 0;
+  const netSavedKwh = accounting?.net_saved_kwh ?? latestSnap?.cumulative_saved_kwh ?? 0;
+  const netIls = accounting?.net_electricity_ils ?? latestSnap?.cumulative_savings_ils ?? 0;
+  const coveragePct = accounting?.avg_coverage_pct ?? latestSnap?.coverage_pct ?? 100;
 
   const lastUpdateIso =
     latestSnap?.timestamp ||
     nodes.map((n) => n.updated_at).sort().slice(-1)[0] ||
     null;
 
-  const activeJob = jobs.find((j) => j.status === "running");
+  const activeJob = jobs.find((j) => j.status === "running" || j.status === "queued");
   const recentJobs = jobs.slice(0, 4);
   const recentDecisions = [...agentLogs].reverse().slice(0, 3);
-  const sortedStripNodes = [...nodes].sort(
-    (a, b) => statusRank(a.status) - statusRank(b.status) || a.node_id.localeCompare(b.node_id)
-  );
+  const sortedStripNodes = [...nodes].sort((a, b) => {
+    const ra = nodeDisplayState(a).rank;
+    const rb = nodeDisplayState(b).rank;
+    return ra - rb || a.node_id.localeCompare(b.node_id);
+  });
 
   const statusRows: Array<{ key: string; dot: string; label: string; count: number }> = [
-    ...(processingNodes > 0
-      ? [{ key: "processing", dot: "blue", label: "מבצעות עיבוד", count: processingNodes }]
+    ...(stateBuckets.processing > 0
+      ? [{ key: "processing", dot: "blue", label: "מבצעות עיבוד", count: stateBuckets.processing }]
       : []),
-    { key: "available", dot: "ok", label: "זמינות לעיבוד", count: availableNodes },
-    { key: "user_active", dot: "busy", label: "בשימוש העובדים", count: userActiveNodes },
-    { key: "sleep", dot: "idle", label: "במצב שינה", count: sleepNodes },
-    ...(offlineNodes > 0
-      ? [{ key: "offline", dot: "bad", label: "תקלה או ניתוק", count: offlineNodes }]
+    { key: "available", dot: "ok", label: "זמינות לעיבוד", count: stateBuckets.available },
+    ...(stateBuckets.shutdown_pending > 0
+      ? [{ key: "shutdown_pending", dot: "busy", label: "ממתינות לכיבוי", count: stateBuckets.shutdown_pending }]
       : []),
+    { key: "user_active", dot: "busy", label: "בשימוש העובדים", count: stateBuckets.user_active },
+    { key: "protected", dot: "busy", label: "מוגנות (קריטיות/מדיניות)", count: stateBuckets.protected },
+    { key: "simulated_off", dot: "idle", label: "כבויות בהדמיה", count: stateBuckets.simulated_off },
+    ...(stateBuckets.offline > 0
+      ? [{ key: "offline", dot: "bad", label: "הקשר נותק", count: stateBuckets.offline }]
+      : []),
+  ];
+
+  const scopeOptions: Array<{ id: string; label: string }> = [
+    { id: "ALL", label: "כל האתרים" },
+    ...sites.map((s) => ({ id: s.site_id, label: siteLabelHe(s.site_id) })),
   ];
 
   return (
     <div>
-      {/* Page Title & Primary Action */}
+      {/* Page Title, Site Scope Selector & Primary Action */}
       <div className="cg-title-row">
         <div>
           <h1 className="cg-h1">סקירת האשכול</h1>
-          <div className="cg-subtitle">
+          <div className="cg-subtitle flex-wrap">
             <span>{topologyLabelHe(deploymentTopology)}</span>
             <i className="cg-divdot" aria-hidden="true" />
             <span>
-              עודכן ב־<Ltr>{formatTimeLtr(lastUpdateIso)}</Ltr>
+              היקף: {siteLabelHe(siteScope)} · עודכן ב־<Ltr>{formatTimeLtr(lastUpdateIso)}</Ltr>
             </span>
+            {sites.length > 0 && (
+              <>
+                <i className="cg-divdot" aria-hidden="true" />
+                <span className="inline-flex flex-wrap items-center gap-3">
+                  {sites.map((s) => (
+                    <span
+                      key={s.site_id}
+                      className="cg-status text-[13px]"
+                      title={`שער ${s.site_id} · ${s.gateway_connected ? "מחובר" : "מנותק"} · ניתוקים: ${s.outage_count}`}
+                    >
+                      <Radio className="h-3.5 w-3.5 text-[var(--soft)]" aria-hidden="true" />
+                      <i className={`cg-dot ${s.gateway_connected ? "ok" : "bad"}`} aria-hidden="true" />
+                      <span>
+                        שער {siteLabelHe(s.site_id)}: {s.gateway_connected ? "מחובר" : "מנותק"}
+                      </span>
+                    </span>
+                  ))}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          <Button
-            variant="primary"
-            icon={<Plus className="h-[18px] w-[18px]" />}
-            onClick={onOpenNewJob}
-          >
-            משימה חדשה
-          </Button>
+        <div className="flex flex-wrap items-center gap-3">
+          {sites.length > 1 && (
+            <div className="cg-seg" role="group" aria-label="סינון היקף לפי אתר">
+              {scopeOptions.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onChangeSiteScope(opt.id)}
+                  className={siteScope === opt.id ? "on" : ""}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {canOperate && (
+            <Button
+              variant="primary"
+              icon={<Plus className="h-[18px] w-[18px]" />}
+              onClick={onOpenNewJob}
+            >
+              משימה חדשה
+            </Button>
+          )}
         </div>
       </div>
 
-      {/* Live Running Job Progress Strip — shown ONLY while work is actively executing */}
+      {/* Live Running / Queued Job Strip */}
       {activeJob && (
         <section
           aria-label="משימה פעילה כעת"
@@ -217,8 +269,8 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
               <span className="cg-status font-semibold text-[var(--accent)]">
-                <i className="cg-dot blue" aria-hidden="true" />
-                בעיבוד כעת
+                <i className={`cg-dot ${activeJob.status === "running" ? "blue" : "busy"}`} aria-hidden="true" />
+                {activeJob.status === "running" ? "בעיבוד כעת" : "ממתינה לעמדות"}
               </span>
               <span className="text-[15px] font-semibold text-[var(--ink)]">
                 {renderMixedHebrew(activeJob.title)}
@@ -244,6 +296,12 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
             </div>
           </div>
 
+          {activeJob.waiting_reason_he && (
+            <div className="mt-2 text-[13px] text-[var(--warn)]">
+              {renderMixedHebrew(activeJob.waiting_reason_he)}
+            </div>
+          )}
+
           <div
             className="mt-3 h-[6px] w-full overflow-hidden rounded-full bg-[var(--track)]"
             role="progressbar"
@@ -257,21 +315,26 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
             />
           </div>
 
-          {activeJob.assigned_node_ids.length > 0 && (
-            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-[var(--muted)]">
-              <span>
-                עמדות משתתפות: <Ltr>{activeJob.assigned_node_ids.join(", ")}</Ltr>
-              </span>
-              <button
-                type="button"
-                className="cg-link text-[13px]"
-                onClick={() => onSelectJob(activeJob)}
-              >
-                פרטי המשימה
-                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          )}
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[13px] text-[var(--muted)]">
+            <span>
+              עמדות משתתפות:{" "}
+              <Ltr>{activeJob.assigned_node_ids.length > 0 ? activeJob.assigned_node_ids.join(", ") : "ממתין להצעה"}</Ltr>
+              {activeJob.selected_sites.length > 0 && (
+                <>
+                  {" "}
+                  · אתרים: {activeJob.selected_sites.map(siteLabelHe).join(", ")}
+                </>
+              )}
+            </span>
+            <button
+              type="button"
+              className="cg-link text-[13px]"
+              onClick={() => onSelectJob(activeJob)}
+            >
+              פרטי המשימה
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
         </section>
       )}
 
@@ -279,44 +342,61 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
       <div className="cg-split">
         <section className="cg-panel cg-figure-panel">
           <div className="cg-measure-hd">
-            <h2 className="cg-h2">הספק האשכול</h2>
+            <h2 className="cg-h2">הספק האשכול ({siteLabelHe(siteScope)})</h2>
             <div className="cg-key">
               <span>
                 <i aria-hidden="true" />
-                בפועל
+                בפועל (מודל)
               </span>
               <span>
                 <i className="dashed" aria-hidden="true" />
-                ללא ניהול <Ltr>{Math.round(baselineWatts)} W</Ltr>
+                בסיס ללא ניהול <Ltr>{Math.round(baselineWatts)} W</Ltr>
               </span>
             </div>
           </div>
 
-          <div className="cg-measures">
-            <bdi className="cg-value" dir="ltr">
-              {Math.round(actualWatts)} <span className="cg-unit">W</span>
-            </bdi>
+          <div className="cg-measures flex-wrap justify-between gap-3">
+            <div className="flex flex-wrap items-baseline gap-3">
+              <bdi className="cg-value" dir="ltr">
+                {Math.round(actualWatts)} <span className="cg-unit">W</span>
+              </bdi>
 
-            <div className="flex items-center gap-[9px]">
-              {baselineWatts > 0 && savingsPct > 0.2 ? (
-                <>
-                  <span className="cg-tick">
-                    <ArrowDownRight className="h-[17px] w-[17px]" aria-hidden="true" />
-                    {savingsPct.toFixed(1)}%
-                  </span>
-                  <span className="cg-note">פחות מהספק הבסיס</span>
-                </>
-              ) : baselineWatts > 0 && savingsPct < -0.2 ? (
-                <>
-                  <span className="cg-tick warn">
-                    <ArrowUpRight className="h-[17px] w-[17px]" aria-hidden="true" />
-                    {Math.abs(savingsPct).toFixed(1)}%
-                  </span>
-                  <span className="cg-note">מעל הספק הבסיס</span>
-                </>
-              ) : (
-                <span className="cg-note">זהה להספק הבסיס</span>
-              )}
+              <div className="flex items-center gap-[9px]">
+                {baselineWatts > 0 && savingsPct > 0.2 ? (
+                  <>
+                    <span className="cg-tick">
+                      <ArrowDownRight className="h-[17px] w-[17px]" aria-hidden="true" />
+                      {savingsPct.toFixed(1)}%
+                    </span>
+                    <span className="cg-note">פחות מהספק הבסיס</span>
+                  </>
+                ) : baselineWatts > 0 && savingsPct < -0.2 ? (
+                  <>
+                    <span className="cg-tick warn">
+                      <ArrowUpRight className="h-[17px] w-[17px]" aria-hidden="true" />
+                      {Math.abs(savingsPct).toFixed(1)}%
+                    </span>
+                    <span className="cg-note">מעל הספק הבסיס (עיבוד פעיל)</span>
+                  </>
+                ) : (
+                  <span className="cg-note">זהה להספק הבסיס</span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-[13px] text-[var(--muted)]">
+              <span>
+                נטו מצטבר:{" "}
+                <strong className={netIls >= 0 ? "text-[var(--good)]" : "text-[var(--bad)]"}>
+                  <Ltr>
+                    {netIls >= 0 ? "" : "-"}₪{Math.abs(netIls).toFixed(4)}
+                  </Ltr>
+                </strong>{" "}
+                (<Ltr>{netSavedKwh.toFixed(4)} kWh</Ltr>)
+              </span>
+              <span>
+                כיסוי מדידה: <Ltr>{coveragePct.toFixed(0)}%</Ltr>
+              </span>
             </div>
           </div>
 
@@ -350,13 +430,16 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
             }}
             aria-label="התפלגות מצבי העמדות"
           >
-            {sortedStripNodes.map((n) => (
-              <span
-                key={n.node_id}
-                className={stripColorClass(n.status)}
-                title={`${n.node_id} · ${n.display_name_he}`}
-              />
-            ))}
+            {sortedStripNodes.map((n) => {
+              const ds = nodeDisplayState(n);
+              return (
+                <span
+                  key={n.node_id}
+                  className={ds.dotClass}
+                  title={`${n.node_id} (${siteLabelHe(n.site_id)}) · ${ds.labelShort}`}
+                />
+              );
+            })}
           </div>
 
           <div className="cg-caplist">
@@ -372,13 +455,13 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
           </div>
 
           <footer className="cg-capacity-footer">
-            <span>
+            <span title="ליבות CPU אכיפות שהוצעו מקומית בעמדות compute_only זמינות">
               <Cpu aria-hidden="true" />
-              <Ltr>{freeCores}</Ltr> ליבות פנויות
+              <Ltr>{offeredCores.toFixed(1)}</Ltr> ליבות מוצעות
             </span>
-            <span>
+            <span title="מאיצי GPU מאומתים בפועל (במעבדת CPU הערך הוא 0 GPU)">
               <CircuitBoard aria-hidden="true" />
-              <Ltr>{availableGpus} GPU</Ltr> {availableGpus === 1 ? "זמין" : "זמינים"}
+              <Ltr>{verifiedGpus} GPU</Ltr> מאומתים
             </span>
           </footer>
         </section>
@@ -500,7 +583,7 @@ export const KpiOverview: React.FC<KpiOverviewProps> = ({
         <Info className="h-[15px] w-[15px] shrink-0" aria-hidden="true" />
         <span>
           {topologyDisclosureHe ||
-            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני העמדות, ההספק והמעבר למצב שינה מבוססים על סימולציה."}
+            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל באמצעות ONNX. הספק החשמלי וכיבוי העמדות החלשות פועלים במצב סימולציה בטוח בלבד."}
         </span>
       </footer>
     </div>

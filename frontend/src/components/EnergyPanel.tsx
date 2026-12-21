@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowDownRight,
   ArrowUpRight,
@@ -12,12 +13,20 @@ import {
 } from "lucide-react";
 import type {
   EnergySnapshot,
+  FinancialSimulationRequestV2,
   NodeInfo,
   OrgScaleSimulationResponse,
+  PersistedAccounting,
   PolicySettings,
+  SiteInfo,
 } from "../types";
 import { formatTimeLtr } from "../types";
-import { nodeStatusMeta, shortStationDisplayName } from "../utils/hebrewFormat";
+import {
+  nodeDisplayState,
+  policyGroupLabelHe,
+  shortStationDisplayName,
+  siteLabelHe,
+} from "../utils/hebrewFormat";
 import { Button } from "./ui/Button";
 import { DialogShell } from "./ui/DialogShell";
 import { Ltr } from "./ui/Ltr";
@@ -25,18 +34,71 @@ import { PowerChart } from "./ui/PowerChart";
 
 interface EnergyPanelProps {
   nodes: NodeInfo[];
+  sites: SiteInfo[];
+  siteScope: string;
+  onChangeSiteScope: (scope: string) => void;
   energySnapshots: EnergySnapshot[];
+  accounting: PersistedAccounting | null;
   policy: PolicySettings;
+  isAdmin: boolean;
   onUpdateTariff: (tariff: number) => Promise<any>;
-  onSimulateOrgScale: (params: Record<string, number>) => Promise<OrgScaleSimulationResponse>;
+  onSimulateOrgScale: (params: FinancialSimulationRequestV2) => Promise<OrgScaleSimulationResponse>;
   onSelectNode: (nodeId: string) => void;
   topologyDisclosureHe?: string;
 }
 
+type PeriodTab = "daily" | "monthly" | "annual";
+
+const PRESETS: Record<
+  "lab_10" | "fleet_100" | "hypothetical_20k",
+  {
+    label: string;
+    isHypothetical: boolean;
+    weak: number;
+    strong: number;
+    protectedCount: number;
+    unclassified: number;
+    infraKwh: number;
+  }
+> = {
+  lab_10: {
+    label: "מעבדה (10)",
+    isHypothetical: false,
+    weak: 3,
+    strong: 5,
+    protectedCount: 2,
+    unclassified: 0,
+    infraKwh: 1.2,
+  },
+  fleet_100: {
+    label: "תרחיש 100 עמדות",
+    isHypothetical: true,
+    weak: 60,
+    strong: 30,
+    protectedCount: 10,
+    unclassified: 0,
+    infraKwh: 11.6,
+  },
+  hypothetical_20k: {
+    label: "תרחיש 20,000 היפותטי",
+    isHypothetical: true,
+    weak: 12000,
+    strong: 6000,
+    protectedCount: 2000,
+    unclassified: 0,
+    infraKwh: 2320,
+  },
+};
+
 export const EnergyPanel: React.FC<EnergyPanelProps> = ({
   nodes,
+  sites,
+  siteScope,
+  onChangeSiteScope,
   energySnapshots,
+  accounting,
   policy,
+  isAdmin,
   onUpdateTariff,
   onSimulateOrgScale,
   onSelectNode,
@@ -48,46 +110,133 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
   const [tariffInput, setTariffInput] = useState(policy.tariff_ils_per_kwh.toFixed(2));
   const [savingTariff, setSavingTariff] = useState(false);
 
-  // Enterprise Scale Simulator sliders (exact spec defaults: 20,000 / 60% / 4 / 10h = 14.4M core-hours/month)
-  const [workstations, setWorkstations] = useState(20000);
-  const [idleRatioPct, setIdleRatioPct] = useState(60);
-  const [freeCoresPerNode, setFreeCoresPerNode] = useState(4);
-  const [idleHoursPerDay, setIdleHoursPerDay] = useState(10);
-  const [idleWattsPerNode, setIdleWattsPerNode] = useState(35);
-  const [sleepWattsPerNode, setSleepWattsPerNode] = useState(4);
+  // V2 Disjoint Simulator State (defaults match §5 100-PC acceptance fixture)
+  const [presetKey, setPresetKey] = useState<string>("fleet_100");
+  const [isHypothetical, setIsHypothetical] = useState<boolean>(true);
+  const [weakCount, setWeakCount] = useState<number>(60);
+  const [strongCount, setStrongCount] = useState<number>(30);
+  const [protectedCount, setProtectedCount] = useState<number>(10);
+  const [unclassifiedCount, setUnclassifiedCount] = useState<number>(0);
+
+  // Weak PC local shutdown assumptions
+  const [successfulOffPct, setSuccessfulOffPct] = useState<number>(50);
+  const [hoursOff, setHoursOff] = useState<number>(10);
+  const [baselineWeakW, setBaselineWeakW] = useState<number>(40);
+  const [offW, setOffW] = useState<number>(2);
+
+  // Strong PC compute donor assumptions
+  const [availablePct, setAvailablePct] = useState<number>(50);
+  const [idleWindowHours, setIdleWindowHours] = useState<number>(8);
+  const [offeredCoresPerPc, setOfferedCoresPerPc] = useState<number>(4);
+  const [utilizedPct, setUtilizedPct] = useState<number>(50);
+  const [usefulPct, setUsefulPct] = useState<number>(90);
+  const [computeW, setComputeW] = useState<number>(100);
+  const [donorBaselineW, setDonorBaselineW] = useState<number>(40);
+
+  // Advanced assumptions (local to simulator — NEVER mutates live policy)
+  const [daysPerMonth, setDaysPerMonth] = useState<number>(22);
+  const [addedInfraKwh, setAddedInfraKwh] = useState<number>(11.6);
+  const [simTariff, setSimTariff] = useState<number>(policy.tariff_ils_per_kwh);
+  const [displacedUnits, setDisplacedUnits] = useState<number>(0);
+  const [marginalRateIls, setMarginalRateIls] = useState<number>(0);
+  const [otherCostsIls, setOtherCostsIls] = useState<number>(0);
+
+  const [periodTab, setPeriodTab] = useState<PeriodTab>("monthly");
   const [orgSim, setOrgSim] = useState<OrgScaleSimulationResponse | null>(null);
+  const [simStale, setSimStale] = useState<boolean>(false);
+  const [simError, setSimError] = useState<string | null>(null);
+  const reqSeqRef = useRef<number>(0);
+
+  const totalWorkstations = weakCount + strongCount + protectedCount + unclassifiedCount;
+
+  const applyPreset = (key: keyof typeof PRESETS) => {
+    const p = PRESETS[key];
+    setPresetKey(key);
+    setIsHypothetical(p.isHypothetical);
+    setWeakCount(p.weak);
+    setStrongCount(p.strong);
+    setProtectedCount(p.protectedCount);
+    setUnclassifiedCount(p.unclassified);
+    setAddedInfraKwh(p.infraKwh);
+  };
 
   useEffect(() => {
-    let cancelled = false;
+    const mySeq = ++reqSeqRef.current;
     const timer = window.setTimeout(() => {
-      onSimulateOrgScale({
-        workstations,
-        idle_ratio_pct: idleRatioPct,
-        free_cores_per_node: freeCoresPerNode,
-        idle_hours_per_day: idleHoursPerDay,
-        idle_watts_per_node: idleWattsPerNode,
-        sleep_watts_per_node: sleepWattsPerNode,
-        tariff_ils_per_kwh: policy.tariff_ils_per_kwh,
-      })
+      setSimStale(true);
+      const payload: FinancialSimulationRequestV2 = {
+        schema_version: "v2",
+        scenario_preset: presetKey,
+        is_hypothetical: isHypothetical,
+        total_workstations: totalWorkstations,
+        eligible_weak_count: weakCount,
+        protected_count: protectedCount,
+        eligible_strong_count: strongCount,
+        unclassified_count: unclassifiedCount,
+        days: daysPerMonth,
+        months_per_year: 12,
+        successful_off_fraction: successfulOffPct / 100,
+        hours_off: hoursOff,
+        baseline_weak_w: baselineWeakW,
+        off_w: Math.min(offW, baselineWeakW),
+        available_fraction: availablePct / 100,
+        idle_window_hours: idleWindowHours,
+        offered_cores_per_pc: offeredCoresPerPc,
+        usable_ram_gib_per_pc: 8,
+        utilized_fraction: utilizedPct / 100,
+        useful_fraction: usefulPct / 100,
+        compute_w: Math.max(computeW, donorBaselineW),
+        donor_baseline_w: donorBaselineW,
+        verified_gpu_hours: 0,
+        added_infrastructure_kwh: addedInfraKwh,
+        tariff_ils_per_kwh: simTariff,
+        displaced_equivalent_units: displacedUnits,
+        validated_marginal_rate_ils: marginalRateIls,
+        other_incremental_costs_ils: otherCostsIls,
+      };
+      onSimulateOrgScale(payload)
         .then((res) => {
-          if (!cancelled) setOrgSim(res);
+          if (reqSeqRef.current === mySeq) {
+            setOrgSim(res);
+            setSimStale(false);
+            setSimError(null);
+          }
         })
-        .catch(() => {
-          // keep last valid projection on transient network error
+        .catch((err) => {
+          if (reqSeqRef.current === mySeq) {
+            setSimStale(false);
+            setSimError(err instanceof Error ? err.message : "שגיאה בחישוב הסימולציה.");
+          }
         });
-    }, 160);
+    }, 150);
     return () => {
-      cancelled = true;
       window.clearTimeout(timer);
     };
   }, [
-    workstations,
-    idleRatioPct,
-    freeCoresPerNode,
-    idleHoursPerDay,
-    idleWattsPerNode,
-    sleepWattsPerNode,
-    policy.tariff_ils_per_kwh,
+    presetKey,
+    isHypothetical,
+    totalWorkstations,
+    weakCount,
+    protectedCount,
+    strongCount,
+    unclassifiedCount,
+    daysPerMonth,
+    successfulOffPct,
+    hoursOff,
+    baselineWeakW,
+    offW,
+    availablePct,
+    idleWindowHours,
+    offeredCoresPerPc,
+    utilizedPct,
+    usefulPct,
+    computeW,
+    donorBaselineW,
+    addedInfraKwh,
+    simTariff,
+    displacedUnits,
+    marginalRateIls,
+    otherCostsIls,
     onSimulateOrgScale,
   ]);
 
@@ -115,8 +264,11 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
 
   const wattsDiff = baselineWatts - actualWatts;
   const savingsPct = baselineWatts > 0 ? (wattsDiff / baselineWatts) * 100 : 0;
-  const cumulativeSavedWh = (latestSnap?.cumulative_saved_kwh ?? 0) * 1000;
-  const cumulativeSavingsIls = latestSnap?.cumulative_savings_ils ?? 0;
+  const netSavedKwh = accounting?.net_saved_kwh ?? latestSnap?.cumulative_saved_kwh ?? 0;
+  const netIls = accounting?.net_electricity_ils ?? latestSnap?.cumulative_savings_ils ?? 0;
+  const grossShutdownKwh = accounting?.gross_shutdown_saved_kwh ?? 0;
+  const extraComputeKwh = accounting?.extra_compute_kwh ?? 0;
+  const coveragePct = accounting?.avg_coverage_pct ?? latestSnap?.coverage_pct ?? 100;
   const lastUpdated =
     latestSnap?.timestamp || nodes.map((n) => n.updated_at).sort().slice(-1)[0] || null;
 
@@ -133,11 +285,19 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
     setSavingTariff(true);
     try {
       await onUpdateTariff(parsed);
+      setSimTariff(parsed);
       setTariffDialogOpen(false);
     } finally {
       setSavingTariff(false);
     }
   };
+
+  const activePeriod =
+    periodTab === "daily"
+      ? orgSim?.daily
+      : periodTab === "annual"
+        ? orgSim?.annual
+        : orgSim?.monthly;
 
   return (
     <div>
@@ -146,7 +306,7 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
         <div>
           <h1 className="cg-h1">אנרגיה ויעילות</h1>
           <div className="cg-subtitle">
-            <span>הספק בפועל מול הפעלה ללא ניהול</span>
+            <span>היקף: {siteLabelHe(siteScope)} · מרווחי מדידה שמורים</span>
             <i className="cg-divdot" aria-hidden="true" />
             <span>
               עודכן ב־<Ltr>{formatTimeLtr(lastUpdated)}</Ltr>
@@ -155,6 +315,28 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {sites.length > 1 && (
+            <div className="cg-seg" role="group" aria-label="סינון אנרגיה לפי אתר">
+              <button
+                type="button"
+                onClick={() => onChangeSiteScope("ALL")}
+                className={siteScope === "ALL" ? "on" : ""}
+              >
+                כל האתרים
+              </button>
+              {sites.map((s) => (
+                <button
+                  key={s.site_id}
+                  type="button"
+                  onClick={() => onChangeSiteScope(s.site_id)}
+                  className={siteScope === s.site_id ? "on" : ""}
+                >
+                  {siteLabelHe(s.site_id)}
+                </button>
+              ))}
+            </div>
+          )}
+
           <Button
             variant="secondary"
             icon={chartPaused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
@@ -162,25 +344,27 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
           >
             {chartPaused ? "המשך עדכון" : "השהיית גרף"}
           </Button>
-          <Button
-            variant="secondary"
-            icon={<Settings2 className="h-[18px] w-[18px]" />}
-            onClick={() => {
-              setTariffInput(policy.tariff_ils_per_kwh.toFixed(2));
-              setTariffDialogOpen(true);
-            }}
-          >
-            תעריף חשמל
-          </Button>
+          {isAdmin && (
+            <Button
+              variant="secondary"
+              icon={<Settings2 className="h-[18px] w-[18px]" />}
+              onClick={() => {
+                setTariffInput(policy.tariff_ils_per_kwh.toFixed(2));
+                setTariffDialogOpen(true);
+              }}
+            >
+              תעריף חשמל
+            </Button>
+          )}
         </div>
       </div>
 
-      {/* Top Asymmetric Split: Cluster Power Chart + Cumulative Savings Card */}
+      {/* Top Asymmetric Split: Cluster Power Chart + Interval-Locked Accounting Card */}
       <div className="cg-split">
         <section className="cg-panel cg-figure-panel">
           <div className="cg-measure-hd">
             <h2 className="cg-h2">
-              הספק האשכול
+              הספק האשכול ({siteLabelHe(siteScope)})
               {chartPaused && (
                 <span className="ms-2 text-[13px] font-normal text-[var(--warn)]">(מושהה)</span>
               )}
@@ -188,7 +372,7 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
             <div className="cg-key">
               <span>
                 <i aria-hidden="true" />
-                בפועל
+                בפועל (מודל)
               </span>
               <span>
                 <i className="dashed" aria-hidden="true" />
@@ -233,34 +417,37 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
 
         <section className="cg-panel flex flex-col justify-between px-[var(--pad)] py-[23px]">
           <div>
-            <h2 className="cg-h2">חיסכון מצטבר</h2>
+            <h2 className="cg-h2">מאזן חשמל נטו מצטבר</h2>
             <div className="cg-measures">
-              <bdi className="cg-value" dir="ltr">
-                {cumulativeSavedWh.toFixed(2)} <span className="cg-unit">Wh</span>
+              <bdi
+                className={`cg-value ${netIls < 0 ? "text-[var(--bad)]" : ""}`}
+                dir="ltr"
+              >
+                {netIls >= 0 ? "" : "-"}₪{Math.abs(netIls).toFixed(4)}
               </bdi>
             </div>
           </div>
 
           <div className="mt-3">
             <div className="cg-pair">
-              <span>הפרש הספק נוכחי</span>
-              <b className={wattsDiff >= 0 ? "text-[var(--good)]" : "text-[var(--warn)]"}>
-                <Ltr>
-                  {wattsDiff >= 0 ? `${Math.round(wattsDiff)} W` : `+${Math.round(Math.abs(wattsDiff))} W`}
-                </Ltr>
+              <span>חיסכון גולמי מכיבוי עמדות חלשות</span>
+              <Ltr className="text-[var(--good)]">+{grossShutdownKwh.toFixed(4)} kWh</Ltr>
+            </div>
+            <div className="cg-pair">
+              <span>תוספת חשמל מעיבוד מבוזר</span>
+              <Ltr className="text-[var(--warn)]">-{extraComputeKwh.toFixed(4)} kWh</Ltr>
+            </div>
+            <div className="cg-pair">
+              <span>חיסכון נטו באנרגיה</span>
+              <b className={netSavedKwh >= 0 ? "text-[var(--good)]" : "text-[var(--bad)]"}>
+                <Ltr>{netSavedKwh.toFixed(4)} kWh</Ltr>
               </b>
             </div>
             <div className="cg-pair">
-              <span>הספק ללא ניהול</span>
-              <Ltr>{Math.round(baselineWatts)} W</Ltr>
-            </div>
-            <div className="cg-pair">
-              <span>תעריף לקוט״ש</span>
-              <Ltr>₪{policy.tariff_ils_per_kwh.toFixed(2)}</Ltr>
-            </div>
-            <div className="cg-pair">
-              <span>חיסכון בעלות</span>
-              <Ltr>₪{cumulativeSavingsIls.toFixed(4)}</Ltr>
+              <span>כיסוי מדידה / תעריף דוגמה</span>
+              <Ltr>
+                {coveragePct.toFixed(0)}% · ₪{policy.tariff_ils_per_kwh.toFixed(2)}/kWh
+              </Ltr>
             </div>
           </div>
         </section>
@@ -269,8 +456,8 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
       {/* Node Efficiency Ranking Table */}
       <section className="cg-panel cg-gap-top">
         <div className="cg-panel-head">
-          <h2 className="cg-h2">יעילות לפי עמדה</h2>
-          <span className="cg-note">מסמכים לכל ואט־שעה</span>
+          <h2 className="cg-h2">יעילות ומצב אנרגטי לפי עמדה</h2>
+          <span className="cg-note">מסמכים לכל ואט־שעה (פרופיל מידול)</span>
         </div>
 
         <div className="cg-table-frame">
@@ -278,6 +465,7 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
             <thead>
               <tr>
                 <th>עמדה</th>
+                <th>אתר וקבוצה</th>
                 <th>מצב</th>
                 <th>
                   <span className="inline-flex items-center gap-1.5">
@@ -291,7 +479,8 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
             </thead>
             <tbody>
               {rankedNodes.map((n) => {
-                const sm = nodeStatusMeta(n.status);
+                const ds = nodeDisplayState(n);
+                const isProt = n.policy_group === "protected" || n.is_critical;
                 const effPct = Math.min(100, Math.round((n.efficiency_docs_per_wh / maxEff) * 100));
                 const watts = n.status === "offline" ? 0 : Math.round(n.estimated_watts);
                 return (
@@ -304,18 +493,21 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
                       <div className="cg-station">
                         <span className="cg-station-name">{shortStationDisplayName(n.display_name_he)}</span>
                         <Ltr className="cg-station-id">{n.node_id}</Ltr>
-                        {n.is_critical && (
+                        {isProt && (
                           <span className="inline-flex items-center gap-[5px] text-[13px] font-medium text-[var(--warn)]">
                             <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                            קריטית
+                            מוגנת
                           </span>
                         )}
                       </div>
                     </td>
+                    <td className="text-[13px] text-[var(--muted)]">
+                      {siteLabelHe(n.site_id)} · {policyGroupLabelHe(n.policy_group)}
+                    </td>
                     <td>
                       <span className="cg-status">
-                        <i className={`cg-dot ${sm.dotClass}`} aria-hidden="true" />
-                        {sm.labelShort}
+                        <i className={`cg-dot ${ds.dotClass}`} aria-hidden="true" />
+                        {ds.labelShort}
                       </span>
                     </td>
                     <td>
@@ -340,169 +532,497 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
         </div>
       </section>
 
-      {/* Enterprise Scale Simulator */}
+      {/* Repaired v2 Disjoint Financial & Capacity Simulator */}
       <section className="cg-panel cg-gap-top p-[var(--pad)]">
-        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--rule)] pb-4">
-          <h2 className="cg-h2">סימולטור הרחבה ארגונית</h2>
-          <span className="text-[13px] text-[var(--muted)]">
-            הערכת פוטנציאל מחשוב וחיסכון חשמל בארגון גדול
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--rule)] pb-4">
+          <div>
+            <h2 className="cg-h2">סימולטור קיבולת וחיסכון נטו (מודל מפריד v2)</h2>
+            <p className="mt-0.5 text-[13px] text-[var(--muted)]">
+              חישוב מופרד ללא כפילויות: עמדות חלשות לכיבוי, עמדות חזקות לעיבוד ועמדות מוגנות. הסימולטור אינו משנה את המדיניות החיה.
+            </p>
+          </div>
+
+          <div className="cg-seg" role="group" aria-label="תבניות תרחיש מהירות">
+            {(Object.keys(PRESETS) as Array<keyof typeof PRESETS>).map((k) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => applyPreset(k)}
+                className={presetKey === k ? "on" : ""}
+              >
+                {PRESETS[k].label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="mt-6 grid grid-cols-1 gap-8 lg:grid-cols-2">
-          {/* Sliders Column */}
-          <div className="space-y-4">
-            <label className="block">
-              <div className="mb-1.5 flex items-center justify-between text-[14px]">
-                <span className="text-[var(--muted)]">מספר עמדות בארגון</span>
-                <Ltr className="font-semibold text-[var(--ink)]">
-                  {workstations.toLocaleString("en-US")}
-                </Ltr>
+          {/* 3 Compact Input Groups */}
+          <div className="space-y-5">
+            {/* Group 1: Disjoint Fleet Composition */}
+            <div className="rounded-[10px] border border-[var(--rule)] bg-[var(--wash)] p-4">
+              <div className="mb-3 flex items-center justify-between">
+                <span className="text-[14px] font-semibold text-[var(--ink)]">1. הרכב צי העמדות (קבוצות זרות)</span>
+                <span className="text-[13px] text-[var(--muted)]">
+                  סה״כ <Ltr className="font-semibold text-[var(--ink)]">{totalWorkstations.toLocaleString("en-US")}</Ltr>
+                </span>
               </div>
-              <input
-                type="range"
-                min={500}
-                max={50000}
-                step={500}
-                value={workstations}
-                onChange={(e) => setWorkstations(Number(e.target.value))}
-                className="cg-slider w-full"
-              />
-            </label>
-
-            <label className="block">
-              <div className="mb-1.5 flex items-center justify-between text-[14px]">
-                <span className="text-[var(--muted)]">אחוז עמדות פנויות</span>
-                <Ltr className="font-semibold text-[var(--ink)]">{idleRatioPct}%</Ltr>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <label className="block text-[12px] text-[var(--muted)]">
+                  חלשות (כיבוי)
+                  <input
+                    type="number"
+                    min={0}
+                    max={250000}
+                    value={weakCount}
+                    onChange={(e) => {
+                      setPresetKey("custom");
+                      setWeakCount(Math.max(0, Number(e.target.value) || 0));
+                    }}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1.5 text-left"
+                  />
+                </label>
+                <label className="block text-[12px] text-[var(--muted)]">
+                  חזקות (עיבוד)
+                  <input
+                    type="number"
+                    min={0}
+                    max={250000}
+                    value={strongCount}
+                    onChange={(e) => {
+                      setPresetKey("custom");
+                      setStrongCount(Math.max(0, Number(e.target.value) || 0));
+                    }}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1.5 text-left"
+                  />
+                </label>
+                <label className="block text-[12px] text-[var(--muted)]">
+                  מוגנות
+                  <input
+                    type="number"
+                    min={0}
+                    max={250000}
+                    value={protectedCount}
+                    onChange={(e) => {
+                      setPresetKey("custom");
+                      setProtectedCount(Math.max(0, Number(e.target.value) || 0));
+                    }}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1.5 text-left"
+                  />
+                </label>
+                <label className="block text-[12px] text-[var(--muted)]">
+                  לא מסווגות
+                  <input
+                    type="number"
+                    min={0}
+                    max={250000}
+                    value={unclassifiedCount}
+                    onChange={(e) => {
+                      setPresetKey("custom");
+                      setUnclassifiedCount(Math.max(0, Number(e.target.value) || 0));
+                    }}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1.5 text-left"
+                  />
+                </label>
               </div>
-              <input
-                type="range"
-                min={20}
-                max={90}
-                step={5}
-                value={idleRatioPct}
-                onChange={(e) => setIdleRatioPct(Number(e.target.value))}
-                className="cg-slider w-full"
-              />
-            </label>
-
-            <label className="block">
-              <div className="mb-1.5 flex items-center justify-between text-[14px]">
-                <span className="text-[var(--muted)]">ליבות פנויות בממוצע לעמדה</span>
-                <Ltr className="font-semibold text-[var(--ink)]">{freeCoresPerNode}</Ltr>
-              </div>
-              <input
-                type="range"
-                min={2}
-                max={16}
-                step={1}
-                value={freeCoresPerNode}
-                onChange={(e) => setFreeCoresPerNode(Number(e.target.value))}
-                className="cg-slider w-full"
-              />
-            </label>
-
-            <label className="block">
-              <div className="mb-1.5 flex items-center justify-between text-[14px]">
-                <span className="text-[var(--muted)]">שעות חוסר פעילות ביממה</span>
-                <Ltr className="font-semibold text-[var(--ink)]">{idleHoursPerDay} h</Ltr>
-              </div>
-              <input
-                type="range"
-                min={4}
-                max={18}
-                step={1}
-                value={idleHoursPerDay}
-                onChange={(e) => setIdleHoursPerDay(Number(e.target.value))}
-                className="cg-slider w-full"
-              />
-            </label>
-
-            <div className="grid grid-cols-2 gap-4">
-              <label className="block">
-                <div className="mb-1.5 flex items-center justify-between text-[13px]">
-                  <span className="text-[var(--muted)]">הספק סרק</span>
-                  <Ltr className="font-semibold text-[var(--ink)]">{idleWattsPerNode} W</Ltr>
-                </div>
-                <input
-                  type="range"
-                  min={15}
-                  max={80}
-                  step={1}
-                  value={idleWattsPerNode}
-                  onChange={(e) => setIdleWattsPerNode(Number(e.target.value))}
-                  className="cg-slider w-full"
-                />
-              </label>
-
-              <label className="block">
-                <div className="mb-1.5 flex items-center justify-between text-[13px]">
-                  <span className="text-[var(--muted)]">הספק שינה</span>
-                  <Ltr className="font-semibold text-[var(--ink)]">{sleepWattsPerNode} W</Ltr>
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={15}
-                  step={1}
-                  value={sleepWattsPerNode}
-                  onChange={(e) => setSleepWattsPerNode(Number(e.target.value))}
-                  className="cg-slider w-full"
-                />
-              </label>
             </div>
+
+            {/* Group 2: Local Shutdown for Weak PCs */}
+            <div className="rounded-[10px] border border-[var(--rule)] bg-[var(--wash)] p-4 space-y-3">
+              <div className="text-[14px] font-semibold text-[var(--ink)]">2. כיבוי מקומי לעמדות חלשות</div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[13px]">
+                    <span className="text-[var(--muted)]">שיעור הצלחת כיבוי</span>
+                    <Ltr className="font-semibold text-[var(--ink)]">{successfulOffPct}%</Ltr>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={successfulOffPct}
+                    onChange={(e) => setSuccessfulOffPct(Number(e.target.value))}
+                    className="cg-slider w-full"
+                  />
+                </label>
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[13px]">
+                    <span className="text-[var(--muted)]">שעות כיבוי ליום</span>
+                    <Ltr className="font-semibold text-[var(--ink)]">{hoursOff} h</Ltr>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={18}
+                    step={1}
+                    value={hoursOff}
+                    onChange={(e) => setHoursOff(Number(e.target.value))}
+                    className="cg-slider w-full"
+                  />
+                </label>
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[13px]">
+                    <span className="text-[var(--muted)]">הספק סרק בסיס</span>
+                    <Ltr className="font-semibold text-[var(--ink)]">{baselineWeakW} W</Ltr>
+                  </div>
+                  <input
+                    type="range"
+                    min={10}
+                    max={100}
+                    step={2}
+                    value={baselineWeakW}
+                    onChange={(e) => setBaselineWeakW(Number(e.target.value))}
+                    className="cg-slider w-full"
+                  />
+                </label>
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[13px]">
+                    <span className="text-[var(--muted)]">הספק במצב כבוי</span>
+                    <Ltr className="font-semibold text-[var(--ink)]">{Math.min(offW, baselineWeakW)} W</Ltr>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={20}
+                    step={1}
+                    value={offW}
+                    onChange={(e) => setOffW(Number(e.target.value))}
+                    className="cg-slider w-full"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* Group 3: Strong PC Compute Contribution */}
+            <div className="rounded-[10px] border border-[var(--rule)] bg-[var(--wash)] p-4 space-y-3">
+              <div className="text-[14px] font-semibold text-[var(--ink)]">3. תרומת מחשוב בעמדות חזקות</div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[13px]">
+                    <span className="text-[var(--muted)]">זמינות עמדות חזקות</span>
+                    <Ltr className="font-semibold text-[var(--ink)]">{availablePct}%</Ltr>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={availablePct}
+                    onChange={(e) => setAvailablePct(Number(e.target.value))}
+                    className="cg-slider w-full"
+                  />
+                </label>
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[13px]">
+                    <span className="text-[var(--muted)]">ניצולת עבודה בפועל</span>
+                    <Ltr className="font-semibold text-[var(--ink)]">{utilizedPct}%</Ltr>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={utilizedPct}
+                    onChange={(e) => setUtilizedPct(Number(e.target.value))}
+                    className="cg-slider w-full"
+                  />
+                </label>
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[13px]">
+                    <span className="text-[var(--muted)]">חלון פנוי ביום / ליבות לעמדה</span>
+                    <Ltr className="font-semibold text-[var(--ink)]">
+                      {idleWindowHours}h · {offeredCoresPerPc}C
+                    </Ltr>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="range"
+                      min={1}
+                      max={16}
+                      step={1}
+                      value={idleWindowHours}
+                      onChange={(e) => setIdleWindowHours(Number(e.target.value))}
+                      className="cg-slider w-full"
+                      aria-label="חלון פנוי בשעות"
+                    />
+                    <input
+                      type="range"
+                      min={1}
+                      max={16}
+                      step={1}
+                      value={offeredCoresPerPc}
+                      onChange={(e) => setOfferedCoresPerPc(Number(e.target.value))}
+                      className="cg-slider w-full"
+                      aria-label="ליבות מוצעות לעמדה"
+                    />
+                  </div>
+                </label>
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[13px]">
+                    <span className="text-[var(--muted)]">הספק בעיבוד / סרק (תורמת)</span>
+                    <Ltr className="font-semibold text-[var(--ink)]">
+                      {Math.max(computeW, donorBaselineW)}W / {donorBaselineW}W
+                    </Ltr>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="range"
+                      min={40}
+                      max={250}
+                      step={5}
+                      value={computeW}
+                      onChange={(e) => setComputeW(Number(e.target.value))}
+                      className="cg-slider w-full"
+                      aria-label="הספק בעיבוד"
+                    />
+                    <input
+                      type="range"
+                      min={20}
+                      max={120}
+                      step={5}
+                      value={donorBaselineW}
+                      onChange={(e) => setDonorBaselineW(Number(e.target.value))}
+                      className="cg-slider w-full"
+                      aria-label="הספק בסיס תורמת"
+                    />
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            {/* Advanced Assumptions Disclosure */}
+            <details className="cg-details mt-0">
+              <summary>הנחות מתקדמות (תקורת שער/שרת, ימי עבודה, עלויות נוספות ותעריף סימולציה)</summary>
+              <div className="mt-3 grid grid-cols-2 gap-3 text-[13px] sm:grid-cols-3">
+                <label className="block text-[var(--muted)]">
+                  תקורת תשתית (<Ltr>kWh</Ltr>/חודש)
+                  <input
+                    type="number"
+                    step="0.2"
+                    min={0}
+                    value={addedInfraKwh}
+                    onChange={(e) => setAddedInfraKwh(Math.max(0, Number(e.target.value) || 0))}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1 text-left"
+                  />
+                </label>
+                <label className="block text-[var(--muted)]">
+                  ימי עבודה בחודש
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={daysPerMonth}
+                    onChange={(e) => setDaysPerMonth(Math.max(1, Math.min(31, Number(e.target.value) || 22)))}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1 text-left"
+                  />
+                </label>
+                <label className="block text-[var(--muted)]">
+                  יעילות שימושית (<Ltr>%</Ltr>)
+                  <input
+                    type="number"
+                    min={10}
+                    max={100}
+                    value={usefulPct}
+                    onChange={(e) => setUsefulPct(Math.max(10, Math.min(100, Number(e.target.value) || 90)))}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1 text-left"
+                  />
+                </label>
+                <label className="block text-[var(--muted)]">
+                  תעריף סימולציה (<Ltr>₪/kWh</Ltr>)
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0.05}
+                    max={20}
+                    value={simTariff}
+                    onChange={(e) => setSimTariff(Math.max(0.05, Number(e.target.value) || 0.62))}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1 text-left"
+                  />
+                </label>
+                <label className="block text-[var(--muted)]">
+                  יחידות מחשוב חלופיות
+                  <input
+                    type="number"
+                    min={0}
+                    value={displacedUnits}
+                    onChange={(e) => setDisplacedUnits(Math.max(0, Number(e.target.value) || 0))}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1 text-left"
+                  />
+                </label>
+                <label className="block text-[var(--muted)]">
+                  תעריף שולי מאומת (<Ltr>₪</Ltr>)
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0}
+                    value={marginalRateIls}
+                    onChange={(e) => setMarginalRateIls(Math.max(0, Number(e.target.value) || 0))}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1 text-left"
+                  />
+                </label>
+                <label className="block text-[var(--muted)]">
+                  עלויות תוספתיות (<Ltr>₪</Ltr>/חודש)
+                  <input
+                    type="number"
+                    step="1"
+                    min={0}
+                    value={otherCostsIls}
+                    onChange={(e) => setOtherCostsIls(Math.max(0, Number(e.target.value) || 0))}
+                    dir="ltr"
+                    className="cg-input mt-1 w-full py-1 text-left"
+                  />
+                </label>
+              </div>
+            </details>
           </div>
 
-          {/* Projection Summary Column */}
+          {/* Transparent Outputs Column */}
           <div className="flex flex-col justify-between rounded-[12px] border border-[var(--line)] bg-[var(--wash)] p-5">
             <div>
-              <div className="text-[14px] text-[var(--muted)]">כושר מחשוב חודשי פנוי</div>
-              <div className="mt-1 flex items-baseline gap-2.5">
-                <bdi className="cg-value text-[36px]" dir="ltr">
-                  {orgSim ? `${orgSim.monthly_core_hours_millions.toFixed(1)}M` : "14.4M"}
-                </bdi>
-                <span className="text-[15px] text-[var(--muted)]">שעות ליבה בחודש</span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[14px] font-medium text-[var(--muted)]">
+                  תוצאות סימולציה {simStale && "(מחשב...)"}
+                </span>
+                <div className="cg-seg" role="group" aria-label="תקופת הצגה">
+                  {(
+                    [
+                      { k: "daily", l: "יומי" },
+                      { k: "monthly", l: "חודשי" },
+                      { k: "annual", l: "שנתי" },
+                    ] as Array<{ k: PeriodTab; l: string }>
+                  ).map((t) => (
+                    <button
+                      key={t.k}
+                      type="button"
+                      onClick={() => setPeriodTab(t.k)}
+                      className={periodTab === t.k ? "on" : ""}
+                    >
+                      {t.l}
+                    </button>
+                  ))}
+                </div>
               </div>
+
+              {simError && (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-[8px] border border-[var(--badline)] bg-[var(--paper)] px-3 py-2 text-[13px] text-[var(--bad)]"
+                >
+                  {simError}
+                </div>
+              )}
+
+              <div className="mt-4 flex flex-wrap items-baseline justify-between gap-2">
+                <div>
+                  <div className="text-[13px] text-[var(--muted)]">מאזן חשמל נטו ({periodTab === "daily" ? "יומי" : periodTab === "annual" ? "שנתי" : "חודשי"})</div>
+                  <bdi
+                    className={`cg-value text-[34px] ${
+                      (activePeriod?.net_electricity_ils ?? 0) < 0 ? "text-[var(--bad)]" : "text-[var(--good)]"
+                    }`}
+                    dir="ltr"
+                  >
+                    {activePeriod
+                      ? `${activePeriod.net_electricity_ils >= 0 ? "" : "-"}₪${Math.abs(
+                          activePeriod.net_electricity_ils
+                        ).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                      : "—"}
+                  </bdi>
+                </div>
+
+                <div className="text-left" dir="ltr">
+                  <div className="text-[12px] text-[var(--muted)]" dir="rtl">
+                    אנרגיה נטו
+                  </div>
+                  <div className="text-[18px] font-semibold text-[var(--ink)]">
+                    {activePeriod ? `${activePeriod.net_saved_kwh.toLocaleString("en-US")} kWh` : "—"}
+                  </div>
+                </div>
+              </div>
+
+              {orgSim?.negative_net_explanation_he && (
+                <div className="mt-3 flex items-start gap-2 rounded-[8px] border border-[var(--badline)] bg-[var(--paper)] px-3 py-2 text-[13px] text-[var(--bad)]">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{orgSim.negative_net_explanation_he}</span>
+                </div>
+              )}
             </div>
 
             <div className="mt-4">
               <div className="cg-pair">
-                <span>עמדות זמינות במקביל</span>
-                <Ltr>
-                  {(orgSim?.available_workstations ?? Math.round((workstations * idleRatioPct) / 100)).toLocaleString(
-                    "en-US"
-                  )}
+                <span>חיסכון גולמי מכיבוי עמדות חלשות</span>
+                <Ltr className="text-[var(--good)]">
+                  {activePeriod ? `+${activePeriod.gross_saved_kwh.toLocaleString("en-US")} kWh` : "—"}
                 </Ltr>
               </div>
               <div className="cg-pair">
-                <span>ליבות פנויות זמינות</span>
-                <Ltr>
-                  {(
-                    orgSim?.total_free_cores ??
-                    Math.round((workstations * idleRatioPct) / 100) * freeCoresPerNode
-                  ).toLocaleString("en-US")}
+                <span>תוספת חשמל מעיבוד בעמדות חזקות</span>
+                <Ltr className="text-[var(--warn)]">
+                  {activePeriod ? `-${activePeriod.extra_compute_kwh.toLocaleString("en-US")} kWh` : "—"}
                 </Ltr>
               </div>
               <div className="cg-pair">
-                <span>חיסכון שנתי משוער באנרגיה</span>
+                <span>תקורת תשתית שער/שרת</span>
                 <Ltr>
-                  {orgSim ? `${Math.round(orgSim.annual_kwh_saved).toLocaleString("en-US")} kWh` : "—"}
+                  {activePeriod ? `-${activePeriod.added_infrastructure_kwh.toLocaleString("en-US")} kWh` : "—"}
                 </Ltr>
               </div>
               <div className="cg-pair">
-                <span>חיסכון שנתי משוער בעלות</span>
-                <b className="text-[var(--good)]">
+                <span>שעות ליבה מוצעות / שימושיות בפועל</span>
+                <Ltr className="font-medium text-[var(--ink)]">
+                  {activePeriod
+                    ? `${activePeriod.offered_core_hours.toLocaleString("en-US")} / ${activePeriod.useful_core_hours.toLocaleString("en-US")}`
+                    : "—"}
+                </Ltr>
+              </div>
+              <div className="cg-pair">
+                <span>שעות GPU מאומתות</span>
+                <Ltr>{activePeriod ? `${activePeriod.verified_gpu_hours} GPU-h` : "0 GPU-h"}</Ltr>
+              </div>
+              <div className="cg-pair">
+                <span>חיסכון משאבי מחשוב חלופי (אופציונלי)</span>
+                <Ltr>
+                  {activePeriod
+                    ? `₪${activePeriod.avoided_compute_ils.toLocaleString("en-US", {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}`
+                    : "₪0.00"}
+                </Ltr>
+              </div>
+              <div className="cg-pair">
+                <span>תועלת כלכלית נטו כוללת</span>
+                <b
+                  className={
+                    (activePeriod?.net_benefit_ils ?? 0) >= 0 ? "text-[var(--good)]" : "text-[var(--bad)]"
+                  }
+                >
                   <Ltr>
-                    {orgSim ? `₪${Math.round(orgSim.annual_savings_ils).toLocaleString("en-US")}` : "—"}
+                    {activePeriod
+                      ? `${activePeriod.net_benefit_ils >= 0 ? "" : "-"}₪${Math.abs(
+                          activePeriod.net_benefit_ils
+                        ).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                      : "—"}
                   </Ltr>
                 </b>
               </div>
             </div>
 
-            {orgSim?.disclaimer_he && (
-              <p className="mt-4 border-t border-[var(--rule)] pt-3 text-[13px] leading-[1.55] text-[var(--soft)]">
-                {orgSim.disclaimer_he}
-              </p>
+            {orgSim && (
+              <div className="mt-4 space-y-1 border-t border-[var(--rule)] pt-3 text-[12.5px] leading-[1.55] text-[var(--soft)]">
+                <p>{orgSim.tariff_note_he}</p>
+                <p>{orgSim.disclaimer_he}</p>
+              </div>
             )}
           </div>
         </div>
@@ -513,15 +1033,15 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
         <Info className="h-[15px] w-[15px] shrink-0" aria-hidden="true" />
         <span>
           {topologyDisclosureHe ||
-            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני העמדות, ההספק והמעבר למצב שינה מבוססים על סימולציה."}
+            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני ההספק וכיבוי העמדות מבוססים על סימולציה."}
         </span>
       </footer>
 
-      {/* Tariff Settings Modal (matching ComputeGrid-Reference.html) */}
+      {/* Tariff Settings Modal */}
       <DialogShell
         open={tariffDialogOpen}
         onClose={() => setTariffDialogOpen(false)}
-        title="תעריף חשמל"
+        title="תעריף חשמל (מנהל מערכת)"
       >
         <form onSubmit={handleSaveTariff} className="px-[24px] py-[22px]">
           <div className="flex flex-wrap items-center gap-[15px]">
@@ -540,7 +1060,7 @@ export const EnergyPanel: React.FC<EnergyPanelProps> = ({
             </label>
           </div>
           <p className="mt-3 text-[13px] text-[var(--muted)]">
-            התעריף משמש לחישוב עלות למשימה, חיסכון מצטבר וסימולציית ההרחבה הארגונית.
+            עדכון התעריף חל על מרווחי מדידה עתידיים בלבד ואינו משכתב נתונים היסטוריים שנשמרו.
           </p>
           <div className="mt-[25px] flex flex-wrap items-center justify-between gap-[9px]">
             <Button variant="secondary" onClick={() => setTariffDialogOpen(false)} disabled={savingTariff}>

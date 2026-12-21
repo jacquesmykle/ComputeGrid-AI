@@ -9,6 +9,10 @@
 	tls internal
 	encode zstd gzip
 
+	# Block external access to Prometheus metrics — scraped internally on Docker bridge only
+	@metrics path /metrics
+	respond @metrics 403
+
 	header {
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
@@ -18,5 +22,7 @@
 		-Server
 	}
 
-	reverse_proxy backend:8000
+	reverse_proxy backend:8000 {
+		flush_interval -1
+	}
 }

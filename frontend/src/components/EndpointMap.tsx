@@ -4,6 +4,7 @@ import {
   ArrowUp,
   ChevronLeft,
   ChevronsUpDown,
+  Hand,
   Info,
   LayoutGrid,
   List,
@@ -15,42 +16,67 @@ import {
   TriangleAlert,
   UserRound,
 } from "lucide-react";
-import type { NodeDetailResponse, NodeInfo } from "../types";
+import type { NodeDetailResponse, NodeInfo, SiteInfo } from "../types";
 import { formatTimeLtr } from "../types";
-import { nodeStatusMeta, shortStationDisplayName } from "../utils/hebrewFormat";
+import {
+  type DisplayStateKey,
+  hardwareClassLabelHe,
+  nodeDisplayState,
+  policyGroupLabelHe,
+  presenceLabelHe,
+  renderMixedHebrew,
+  shortStationDisplayName,
+  siteLabelHe,
+} from "../utils/hebrewFormat";
 import { Button } from "./ui/Button";
 import { DialogShell } from "./ui/DialogShell";
 import { Ltr } from "./ui/Ltr";
 
 interface EndpointMapProps {
   nodes: NodeInfo[];
+  sites: SiteInfo[];
+  siteScope: string;
+  onChangeSiteScope: (scope: string) => void;
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string | null) => void;
   onFetchNodeDetail: (nodeId: string) => Promise<NodeDetailResponse>;
   onSimulateUserReturn: (nodeId: string) => Promise<any>;
+  onTriggerLocalReclaim: (nodeId: string) => Promise<any>;
+  onSetNodePresence: (nodeId: string, presence: "idle" | "active" | "logged_off") => Promise<any>;
   onSimulateNodeOffline: (nodeId: string) => Promise<any>;
   onSetNodePower: (nodeId: string, state: "sleep" | "wake" | "available") => Promise<any>;
   onSetNodeAvailable: (nodeId: string) => Promise<any>;
+  isGatewayTopology: boolean;
+  labControlsAllowed: boolean;
   topologyDisclosureHe?: string;
 }
 
-type FilterKey = "all" | "available" | "user_active" | "sleep" | "processing" | "offline";
-type SortKey = "node_id" | "status" | "cpu_percent" | "cpu_cores" | "estimated_watts" | "efficiency_docs_per_wh";
+type StateFilterKey = "all" | DisplayStateKey;
+type GroupFilterKey = "all" | "compute_only" | "energy_only" | "protected";
+type SortKey = "node_id" | "site_id" | "status" | "cpu_percent" | "enforceable_cpu_cores" | "estimated_watts";
 
 export const EndpointMap: React.FC<EndpointMapProps> = ({
   nodes,
+  sites,
+  siteScope,
+  onChangeSiteScope,
   selectedNodeId,
   onSelectNode,
   onFetchNodeDetail,
   onSimulateUserReturn,
+  onTriggerLocalReclaim,
+  onSetNodePresence,
   onSimulateNodeOffline,
   onSetNodePower,
   onSetNodeAvailable,
+  isGatewayTopology,
+  labControlsAllowed,
   topologyDisclosureHe,
 }) => {
-  const [filter, setFilter] = useState<FilterKey>("all");
+  const [stateFilter, setStateFilter] = useState<StateFilterKey>("all");
+  const [groupFilter, setGroupFilter] = useState<GroupFilterKey>("all");
   const [query, setQuery] = useState("");
-  const [gridView, setGridView] = useState(false); // Reference defaults to aligned sortable table
+  const [gridView, setGridView] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("node_id");
   const [sortAsc, setSortAsc] = useState(true);
   const [detailState, setDetailState] = useState<{
@@ -65,6 +91,7 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
     [nodes, selectedNodeId]
   );
 
+  // FIXED: Never depend on the `nodes` array here — only fetch when the opened node ID or explicit action tick changes!
   useEffect(() => {
     if (!selectedNodeId) return;
     let cancelled = false;
@@ -78,15 +105,34 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedNodeId, nodes, detailRefreshTick, onFetchNodeDetail]);
+  }, [selectedNodeId, detailRefreshTick, onFetchNodeDetail]);
 
   const detail = selectedNodeId && detailState.nodeId === selectedNodeId ? detailState.data : null;
   const loadingDetail = Boolean(selectedNodeId && detailState.nodeId !== selectedNodeId);
 
-  const counts = useMemo(() => {
-    const c = { all: nodes.length, available: 0, user_active: 0, sleep: 0, processing: 0, offline: 0 };
+  const groupCounts = useMemo(() => {
+    const c = { all: nodes.length, compute_only: 0, energy_only: 0, protected: 0 };
     for (const n of nodes) {
-      const k = nodeStatusMeta(n.status).filterKey;
+      if (n.policy_group === "compute_only") c.compute_only += 1;
+      else if (n.policy_group === "energy_only") c.energy_only += 1;
+      else if (n.policy_group === "protected" || n.is_critical) c.protected += 1;
+    }
+    return c;
+  }, [nodes]);
+
+  const stateCounts = useMemo(() => {
+    const c: Record<StateFilterKey, number> = {
+      all: nodes.length,
+      available: 0,
+      processing: 0,
+      shutdown_pending: 0,
+      user_active: 0,
+      protected: 0,
+      simulated_off: 0,
+      offline: 0,
+    };
+    for (const n of nodes) {
+      const k = nodeDisplayState(n).key;
       c[k] += 1;
     }
     return c;
@@ -96,28 +142,36 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
     const q = query.trim().toLowerCase();
     return nodes
       .filter((n) => {
-        if (filter !== "all" && nodeStatusMeta(n.status).filterKey !== filter) return false;
+        if (groupFilter !== "all") {
+          const isProt = n.policy_group === "protected" || n.is_critical;
+          if (groupFilter === "protected" && !isProt) return false;
+          if (groupFilter !== "protected" && n.policy_group !== groupFilter) return false;
+        }
+        if (stateFilter !== "all" && nodeDisplayState(n).key !== stateFilter) return false;
         if (!q) return true;
         return (
           n.node_id.toLowerCase().includes(q) ||
+          n.site_id.toLowerCase().includes(q) ||
+          siteLabelHe(n.site_id).includes(q) ||
           n.display_name_he.toLowerCase().includes(q) ||
-          shortStationDisplayName(n.display_name_he).toLowerCase().includes(q)
+          policyGroupLabelHe(n.policy_group).includes(q)
         );
       })
       .sort((a, b) => {
         const dir = sortAsc ? 1 : -1;
         if (sortKey === "node_id") return a.node_id.localeCompare(b.node_id) * dir;
-        if (sortKey === "status") return a.status.localeCompare(b.status) * dir;
+        if (sortKey === "site_id") return a.site_id.localeCompare(b.site_id) * dir;
+        if (sortKey === "status") return (nodeDisplayState(a).rank - nodeDisplayState(b).rank) * dir;
         return ((a[sortKey] as number) - (b[sortKey] as number)) * dir;
       });
-  }, [nodes, filter, query, sortKey, sortAsc]);
+  }, [nodes, groupFilter, stateFilter, query, sortKey, sortAsc]);
 
   const handleSort = (key: SortKey) => {
     if (sortKey === key) {
       setSortAsc((prev) => !prev);
     } else {
       setSortKey(key);
-      setSortAsc(key === "node_id" || key === "status");
+      setSortAsc(key === "node_id" || key === "site_id" || key === "status");
     }
   };
 
@@ -131,18 +185,29 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
   };
 
   const connectedCount = nodes.filter((n) => n.connected).length;
-  const freeCores = nodes
-    .filter((n) => n.status === "available")
-    .reduce((sum, n) => sum + n.cpu_cores, 0);
+  const offeredCores = nodes
+    .filter((n) => n.offer_active && n.connected)
+    .reduce((sum, n) => sum + (n.offered_cpu_cores || n.enforceable_cpu_cores || 0), 0);
   const lastUpdated = nodes.map((n) => n.updated_at).sort().slice(-1)[0] || null;
 
-  const filterOptions: Array<{ key: FilterKey; label: string; count: number }> = [
-    { key: "all", label: "הכול", count: counts.all },
-    { key: "available", label: "זמינות", count: counts.available },
-    { key: "user_active", label: "בשימוש", count: counts.user_active },
-    { key: "sleep", label: "בשינה", count: counts.sleep },
-    { key: "processing", label: "בעיבוד", count: counts.processing },
-    ...(counts.offline > 0 ? [{ key: "offline" as FilterKey, label: "תקלה", count: counts.offline }] : []),
+  const groupOptions: Array<{ key: GroupFilterKey; label: string; count: number }> = [
+    { key: "all", label: "כל הקבוצות", count: groupCounts.all },
+    { key: "compute_only", label: "עיבוד בלבד", count: groupCounts.compute_only },
+    { key: "energy_only", label: "חיסכון חשמל", count: groupCounts.energy_only },
+    { key: "protected", label: "מוגנות", count: groupCounts.protected },
+  ];
+
+  const stateOptions: Array<{ key: StateFilterKey; label: string; count: number }> = [
+    { key: "all", label: "הכול", count: stateCounts.all },
+    { key: "available", label: "זמינות", count: stateCounts.available },
+    ...(stateCounts.processing > 0 ? [{ key: "processing" as StateFilterKey, label: "בעיבוד", count: stateCounts.processing }] : []),
+    ...(stateCounts.shutdown_pending > 0
+      ? [{ key: "shutdown_pending" as StateFilterKey, label: "ממתינות לכיבוי", count: stateCounts.shutdown_pending }]
+      : []),
+    { key: "user_active", label: "בשימוש", count: stateCounts.user_active },
+    { key: "protected", label: "מוגנות", count: stateCounts.protected },
+    { key: "simulated_off", label: "כבויות בהדמיה", count: stateCounts.simulated_off },
+    ...(stateCounts.offline > 0 ? [{ key: "offline" as StateFilterKey, label: "הקשר נותק", count: stateCounts.offline }] : []),
   ];
 
   const runNodeAction = async (key: string, fn: () => Promise<any>) => {
@@ -157,37 +222,76 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
 
   return (
     <div>
-      {/* Page Heading */}
+      {/* Page Heading & Site Filter */}
       <div className="cg-title-row">
         <div>
           <h1 className="cg-h1">עמדות</h1>
           <div className="cg-subtitle">
             <span>{connectedCount} עמדות מחוברות</span>
             <i className="cg-divdot" aria-hidden="true" />
-            <span>{freeCores} ליבות פנויות</span>
+            <span>
+              <Ltr>{offeredCores.toFixed(1)}</Ltr> ליבות מוצעות
+            </span>
             <i className="cg-divdot" aria-hidden="true" />
             <span>
               עודכן ב־<Ltr>{formatTimeLtr(lastUpdated)}</Ltr>
             </span>
           </div>
         </div>
+
+        {sites.length > 1 && (
+          <div className="cg-seg" role="group" aria-label="סינון עמדות לפי אתר">
+            <button
+              type="button"
+              onClick={() => onChangeSiteScope("ALL")}
+              className={siteScope === "ALL" ? "on" : ""}
+            >
+              כל האתרים
+            </button>
+            {sites.map((s) => (
+              <button
+                key={s.site_id}
+                type="button"
+                onClick={() => onChangeSiteScope(s.site_id)}
+                className={siteScope === s.site_id ? "on" : ""}
+              >
+                {siteLabelHe(s.site_id)}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Main Workstations Panel */}
       <section className="cg-panel">
-        <div className="cg-toolbox">
-          <div className="cg-filters" role="group" aria-label="סינון לפי מצב עמדה">
-            {filterOptions.map((opt) => (
-              <button
-                key={opt.key}
-                type="button"
-                onClick={() => setFilter(opt.key)}
-                className={filter === opt.key ? "on" : ""}
-              >
-                <span>{opt.label}</span>
-                <Ltr>{opt.count}</Ltr>
-              </button>
-            ))}
+        <div className="cg-toolbox flex-wrap">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="cg-seg" role="group" aria-label="סינון לפי קבוצת מדיניות">
+              {groupOptions.map((g) => (
+                <button
+                  key={g.key}
+                  type="button"
+                  onClick={() => setGroupFilter(g.key)}
+                  className={groupFilter === g.key ? "on" : ""}
+                >
+                  {g.label} (<Ltr>{g.count}</Ltr>)
+                </button>
+              ))}
+            </div>
+
+            <div className="cg-filters" role="group" aria-label="סינון לפי מצב עמדה">
+              {stateOptions.map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setStateFilter(opt.key)}
+                  className={stateFilter === opt.key ? "on" : ""}
+                >
+                  <span>{opt.label}</span>
+                  <Ltr>{opt.count}</Ltr>
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-[10px]">
@@ -197,8 +301,8 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="חיפוש עמדה"
-                aria-label="חיפוש עמדה"
+                placeholder="חיפוש עמדה או אתר"
+                aria-label="חיפוש עמדה או אתר"
               />
             </label>
 
@@ -232,7 +336,8 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
         ) : gridView ? (
           <div className="cg-viewgrid border-t border-[var(--rule)] pt-5">
             {filteredNodes.map((n) => {
-              const sm = nodeStatusMeta(n.status);
+              const ds = nodeDisplayState(n);
+              const isProt = n.policy_group === "protected" || n.is_critical;
               const watts = n.status === "offline" ? 0 : Math.round(n.estimated_watts);
               return (
                 <button
@@ -244,17 +349,22 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
                   <div className="cg-station">
                     <span className="cg-station-name">{shortStationDisplayName(n.display_name_he)}</span>
                     <Ltr className="cg-station-id">{n.node_id}</Ltr>
-                    {n.is_critical && (
-                      <span className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--warn)]">
-                        <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                        קריטית
+                    {isProt && (
+                      <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--warn)]">
+                        <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                        מוגנת
                       </span>
                     )}
                   </div>
 
+                  <div className="flex items-center justify-between text-[13px] text-[var(--muted)]">
+                    <span>{siteLabelHe(n.site_id)}</span>
+                    <span>{policyGroupLabelHe(n.policy_group)}</span>
+                  </div>
+
                   <span className="cg-status text-[var(--ink)]">
-                    <i className={`cg-dot ${sm.dotClass}`} aria-hidden="true" />
-                    {sm.labelShort}
+                    <i className={`cg-dot ${ds.dotClass}`} aria-hidden="true" />
+                    {ds.labelShort}
                   </span>
 
                   <div className="flex items-center justify-between text-[14px] text-[var(--muted)]">
@@ -276,6 +386,12 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
                     </button>
                   </th>
                   <th>
+                    <button type="button" className="cg-sorter" onClick={() => handleSort("site_id")}>
+                      אתר {renderSortIcon("site_id")}
+                    </button>
+                  </th>
+                  <th>קבוצת מדיניות</th>
+                  <th>
                     <button type="button" className="cg-sorter" onClick={() => handleSort("status")}>
                       מצב {renderSortIcon("status")}
                     </button>
@@ -286,28 +402,17 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
                     </button>
                   </th>
                   <th>
-                    <button type="button" className="cg-sorter" onClick={() => handleSort("cpu_cores")}>
-                      ליבות {renderSortIcon("cpu_cores")}
+                    <button
+                      type="button"
+                      className="cg-sorter"
+                      onClick={() => handleSort("enforceable_cpu_cores")}
+                    >
+                      ליבות זמינות {renderSortIcon("enforceable_cpu_cores")}
                     </button>
-                  </th>
-                  <th>
-                    <Ltr>GPU</Ltr>
                   </th>
                   <th>
                     <button type="button" className="cg-sorter" onClick={() => handleSort("estimated_watts")}>
                       הספק {renderSortIcon("estimated_watts")}
-                    </button>
-                  </th>
-                  <th>
-                    <button
-                      type="button"
-                      className="cg-sorter"
-                      onClick={() => handleSort("efficiency_docs_per_wh")}
-                    >
-                      <span>
-                        יעילות (<Ltr>docs/Wh</Ltr>)
-                      </span>
-                      {renderSortIcon("efficiency_docs_per_wh")}
                     </button>
                   </th>
                   <th aria-label="פרטים" />
@@ -315,7 +420,8 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
               </thead>
               <tbody>
                 {filteredNodes.map((n) => {
-                  const sm = nodeStatusMeta(n.status);
+                  const ds = nodeDisplayState(n);
+                  const isProt = n.policy_group === "protected" || n.is_critical;
                   const cpuPct = Math.max(0, Math.min(100, Math.round(n.cpu_percent)));
                   const watts = n.status === "offline" ? 0 : Math.round(n.estimated_watts);
                   return (
@@ -337,18 +443,24 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
                             {shortStationDisplayName(n.display_name_he)}
                           </button>
                           <Ltr className="cg-station-id">{n.node_id}</Ltr>
-                          {n.is_critical && (
+                          {isProt && (
                             <span className="inline-flex items-center gap-[5px] text-[13px] font-medium text-[var(--warn)]">
                               <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                              קריטית
+                              מוגנת
                             </span>
                           )}
                         </div>
                       </td>
+                      <td>{siteLabelHe(n.site_id)}</td>
+                      <td>
+                        <span className="text-[13px] text-[var(--muted)]">
+                          {policyGroupLabelHe(n.policy_group)}
+                        </span>
+                      </td>
                       <td>
                         <span className="cg-status">
-                          <i className={`cg-dot ${sm.dotClass}`} aria-hidden="true" />
-                          {sm.labelShort}
+                          <i className={`cg-dot ${ds.dotClass}`} aria-hidden="true" />
+                          {ds.labelShort}
                         </span>
                       </td>
                       <td>
@@ -360,20 +472,18 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
                         </span>
                       </td>
                       <td>
-                        <Ltr>{n.cpu_cores}</Ltr>
-                      </td>
-                      <td>
-                        {n.gpu_profile ? (
-                          <span>כן</span>
+                        {n.offer_active ? (
+                          <Ltr className="font-medium text-[var(--good)]">
+                            {(n.offered_cpu_cores || n.enforceable_cpu_cores).toFixed(1)}
+                          </Ltr>
                         ) : (
-                          <span className="text-[var(--muted)]">—</span>
+                          <Ltr className="text-[var(--muted)]">
+                            {n.enforceable_cpu_cores.toFixed(1)} ({n.cpu_cores})
+                          </Ltr>
                         )}
                       </td>
                       <td>
                         <Ltr>{watts} W</Ltr>
-                      </td>
-                      <td>
-                        <Ltr>{Math.round(n.efficiency_docs_per_wh)}</Ltr>
                       </td>
                       <td className="end">
                         <ChevronLeft
@@ -395,11 +505,11 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
         <Info className="h-[15px] w-[15px] shrink-0" aria-hidden="true" />
         <span>
           {topologyDisclosureHe ||
-            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני העמדות, ההספק והמעבר למצב שינה מבוססים על סימולציה."}
+            "סביבת הדגמה מקומית. העיבוד מתבצע בפועל. נתוני ההספק והכיבוי המקומי פועלים במצב סימולציה."}
         </span>
       </footer>
 
-      {/* Node Detail Modal (matching ComputeGrid-Reference.html 570px dialog) */}
+      {/* Station Detail Dialog */}
       <DialogShell
         open={Boolean(selectedNode)}
         onClose={() => onSelectNode(null)}
@@ -412,46 +522,98 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
             ""
           )
         }
-        subtitle={selectedNode?.display_name_he}
+        subtitle={
+          selectedNode ? (
+            <span>
+              {siteLabelHe(selectedNode.site_id)} · {policyGroupLabelHe(selectedNode.policy_group)}
+            </span>
+          ) : undefined
+        }
       >
         {selectedNode && (() => {
-          const sm = nodeStatusMeta(selectedNode.status);
+          const ds = nodeDisplayState(selectedNode);
+          const isProtected = selectedNode.policy_group === "protected" || selectedNode.is_critical;
           const watts = selectedNode.status === "offline" ? 0 : Math.round(selectedNode.estimated_watts);
           return (
             <div className="px-[24px] py-[18px]">
-              <div className="[&_.cg-pair]:py-[9px]">
+              {selectedNode.shutdown_warning_he && (
+                <div
+                  role="alert"
+                  className="mb-4 rounded-[8px] border border-[var(--busy)] bg-[var(--wash)] px-3.5 py-2.5 text-[14px] text-[var(--warn)]"
+                >
+                  {renderMixedHebrew(selectedNode.shutdown_warning_he)}
+                </div>
+              )}
+
+              <div className="[&_.cg-pair]:py-[8px]">
                 <div className="cg-pair">
-                  <span>מצב נוכחי</span>
+                  <span>מצב תפעולי</span>
                   <span className="cg-status font-medium">
-                    <i className={`cg-dot ${sm.dotClass}`} aria-hidden="true" />
-                    {sm.labelFull}
+                    <i className={`cg-dot ${ds.dotClass}`} aria-hidden="true" />
+                    {ds.labelFull}
                   </span>
                 </div>
                 <div className="cg-pair">
-                  <span>ניצול מעבד</span>
-                  <Ltr>{Math.round(selectedNode.cpu_percent)}%</Ltr>
+                  <span>אתר וקבוצת מדיניות</span>
+                  <span>
+                    {siteLabelHe(selectedNode.site_id)} · {policyGroupLabelHe(selectedNode.policy_group)}
+                  </span>
                 </div>
                 <div className="cg-pair">
-                  <span>זיכרון RAM</span>
+                  <span>סיווג חומרה ונוכחות</span>
+                  <span>
+                    {hardwareClassLabelHe(selectedNode.hardware_class)} · {presenceLabelHe(selectedNode.presence_state)}
+                  </span>
+                </div>
+                <div className="cg-pair">
+                  <span>מגבלות אכיפות (מול פרופיל מידול)</span>
                   <Ltr>
-                    {selectedNode.ram_gb} GB · {Math.round(selectedNode.ram_percent)}%
+                    {selectedNode.enforceable_cpu_cores.toFixed(1)} CPU / {selectedNode.enforceable_ram_gb.toFixed(1)} GiB (
+                    {selectedNode.cpu_cores}C / {selectedNode.ram_gb}GB)
                   </Ltr>
                 </div>
                 <div className="cg-pair">
-                  <span>ליבות מעבד</span>
-                  <Ltr>{selectedNode.cpu_cores}</Ltr>
+                  <span>מאיצי GPU</span>
+                  <span>
+                    <Ltr>{selectedNode.verified_gpu_count} GPU</Ltr> מאומתים
+                    {selectedNode.modeled_gpu_label && (
+                      <span className="text-[12px] text-[var(--soft)]">
+                        {" "}
+                        (פרופיל מידול: <Ltr>{selectedNode.modeled_gpu_label}</Ltr>)
+                      </span>
+                    )}
+                  </span>
                 </div>
                 <div className="cg-pair">
-                  <span>כרטיס גרפי</span>
-                  <span>{selectedNode.gpu_profile ? <Ltr>{selectedNode.gpu_profile}</Ltr> : "—"}</span>
+                  <span>הצעת עיבוד מקומית</span>
+                  <span>
+                    {selectedNode.offer_active ? (
+                      <span className="font-medium text-[var(--good)]">
+                        פעילה (<Ltr>{selectedNode.offered_cpu_cores.toFixed(1)} CPU</Ltr> · תפוגה{" "}
+                        <Ltr>{formatTimeLtr(selectedNode.offer_expires_at)}</Ltr>)
+                      </span>
+                    ) : (
+                      <span className="text-[var(--muted)]">לא מוצעת כעת</span>
+                    )}
+                  </span>
                 </div>
                 <div className="cg-pair">
-                  <span>הספק נוכחי</span>
-                  <Ltr>{watts} W</Ltr>
+                  <span>ביטחון לוח זמנים / עקיפה מקומית</span>
+                  <span>
+                    <Ltr>{selectedNode.schedule_confidence_band}</Ltr>
+                    {selectedNode.local_override_state && (
+                      <>
+                        {" "}
+                        · <Ltr>{selectedNode.local_override_state}</Ltr>
+                      </>
+                    )}
+                  </span>
                 </div>
                 <div className="cg-pair">
-                  <span>יעילות אנרגטית</span>
-                  <Ltr>{Math.round(selectedNode.efficiency_docs_per_wh)} docs/Wh</Ltr>
+                  <span>ניצול מעבד / הספק (מודל)</span>
+                  <Ltr>
+                    {Math.round(selectedNode.cpu_percent)}% · {watts} W
+                  </Ltr>
                 </div>
                 <div className="cg-pair">
                   <span>מסמכים שעובדו</span>
@@ -459,73 +621,111 @@ export const EndpointMap: React.FC<EndpointMapProps> = ({
                 </div>
               </div>
 
-              {selectedNode.is_critical && (
-                <div className="mt-4 flex items-center gap-2.5 rounded-[8px] border border-[var(--line)] bg-[var(--wash)] px-3.5 py-2.5 text-[14px] text-[var(--warn)]">
-                  <ShieldCheck className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
-                  <span>עמדה קריטית המוגנת ממדיניות שינה ועיבוד עומס גבוה.</span>
+              {selectedNode.last_decision_reason_he && (
+                <div className="mt-3 rounded-[8px] border border-[var(--line)] bg-[var(--wash)] px-3.5 py-2.5 text-[13px] text-[var(--muted)]">
+                  <div className="font-medium text-[var(--ink)]">
+                    החלטה מקומית אחרונה{" "}
+                    {selectedNode.last_decision_code && <Ltr>({selectedNode.last_decision_code})</Ltr>}
+                  </div>
+                  <div className="mt-0.5">{renderMixedHebrew(selectedNode.last_decision_reason_he)}</div>
                 </div>
               )}
 
-              {/* Direct Operational Controls */}
-              <div className="mt-5 border-t border-[var(--rule)] pt-4">
-                <div className="mb-3 text-[13px] font-medium text-[var(--muted)]">
-                  פעולות ובדיקות מדיניות לעמדה
+              {/* Protected workstations are STRICTLY READ-ONLY */}
+              {isProtected ? (
+                <div className="mt-4 flex items-center gap-2.5 rounded-[8px] border border-[var(--line)] bg-[var(--wash)] px-3.5 py-2.5 text-[14px] text-[var(--warn)]">
+                  <ShieldCheck className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+                  <span>
+                    עמדה מוגנת ({selectedNode.protection_reason || "CRITICAL_OR_PROTECTED_ROLE"}) — לקריאה בלבד.
+                    אין פעולות עיבוד, כיבוי או עקיפה זמינות לעמדה זו.
+                  </span>
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    loading={busyAction === "user"}
-                    disabled={busyAction !== null}
-                    icon={<UserRound className="h-4 w-4" />}
-                    onClick={() => runNodeAction("user", () => onSimulateUserReturn(selectedNode.node_id))}
-                  >
-                    חזרת משתמש
-                  </Button>
+              ) : (
+                labControlsAllowed && (
+                  <div className="mt-5 border-t border-[var(--rule)] pt-4">
+                    <div className="mb-3 text-[13px] font-medium text-[var(--muted)]">
+                      בקרות מעבדה לעמדה (מוגבלות לסביבת מעבדה)
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        loading={busyAction === "reclaim"}
+                        disabled={busyAction !== null}
+                        icon={<Hand className="h-4 w-4" />}
+                        onClick={() => runNodeAction("reclaim", () => onTriggerLocalReclaim(selectedNode.node_id))}
+                      >
+                        אני חוזר לעבוד
+                      </Button>
 
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    loading={busyAction === "sleep"}
-                    disabled={busyAction !== null}
-                    icon={selectedNode.status === "sleep" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-                    onClick={() =>
-                      runNodeAction("sleep", () =>
-                        onSetNodePower(
-                          selectedNode.node_id,
-                          selectedNode.status === "sleep" ? "wake" : "sleep"
-                        )
-                      )
-                    }
-                  >
-                    {selectedNode.status === "sleep" ? "הער עמדה" : "העבר לשינה [סימולציה]"}
-                  </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={busyAction === "user"}
+                        disabled={busyAction !== null}
+                        icon={<UserRound className="h-4 w-4" />}
+                        onClick={() => runNodeAction("user", () => onSimulateUserReturn(selectedNode.node_id))}
+                      >
+                        חזרת משתמש
+                      </Button>
 
-                  {selectedNode.status !== "available" && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      loading={busyAction === "avail"}
-                      disabled={busyAction !== null}
-                      icon={<Power className="h-4 w-4" />}
-                      onClick={() => runNodeAction("avail", () => onSetNodeAvailable(selectedNode.node_id))}
-                    >
-                      החזר לזמינות
-                    </Button>
-                  )}
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={busyAction === "idle"}
+                        disabled={busyAction !== null}
+                        icon={<Power className="h-4 w-4" />}
+                        onClick={() =>
+                          runNodeAction("idle", () =>
+                            isGatewayTopology
+                              ? onSetNodePresence(selectedNode.node_id, "idle")
+                              : onSetNodeAvailable(selectedNode.node_id)
+                          )
+                        }
+                      >
+                        סמן כפנויה (Idle)
+                      </Button>
 
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    loading={busyAction === "offline"}
-                    disabled={busyAction !== null}
-                    icon={<TriangleAlert className="h-4 w-4" />}
-                    onClick={() => runNodeAction("offline", () => onSimulateNodeOffline(selectedNode.node_id))}
-                  >
-                    הדמיית תקלה
-                  </Button>
-                </div>
-              </div>
+                      {!isGatewayTopology && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={busyAction === "sleep"}
+                          disabled={busyAction !== null}
+                          icon={
+                            selectedNode.status === "sleep" ? (
+                              <Sun className="h-4 w-4" />
+                            ) : (
+                              <Moon className="h-4 w-4" />
+                            )
+                          }
+                          onClick={() =>
+                            runNodeAction("sleep", () =>
+                              onSetNodePower(
+                                selectedNode.node_id,
+                                selectedNode.status === "sleep" ? "wake" : "sleep"
+                              )
+                            )
+                          }
+                        >
+                          {selectedNode.status === "sleep" ? "הער עמדה" : "שינה [סימולציה]"}
+                        </Button>
+                      )}
+
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        loading={busyAction === "offline"}
+                        disabled={busyAction !== null}
+                        icon={<TriangleAlert className="h-4 w-4" />}
+                        onClick={() => runNodeAction("offline", () => onSimulateNodeOffline(selectedNode.node_id))}
+                      >
+                        הדמיית ניתוק
+                      </Button>
+                    </div>
+                  </div>
+                )
+              )}
 
               {/* Expandable Technical Details: Recent Chunks & Policy Audits */}
               <details className="cg-details">

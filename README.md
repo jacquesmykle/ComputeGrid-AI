@@ -1,21 +1,27 @@
-# ComputeGrid AI — Autonomous Compute & Energy Management
+# ComputeGrid AI — Two-Site Autonomous Compute & Energy Management
 
 > *"Less Waste. More Compute."* / *"כשהארגון הולך לישון, כוח המחשוב שלו מתעורר."*
 
-**ComputeGrid AI** is a 100% local, air-gap-ready autonomous compute and energy management platform. It monitors heterogeneous organizational workstations in real time and balances three policy-governed states:
+**ComputeGrid AI** is a 100% local, air-gap-ready autonomous compute and energy management platform organized as a **Master Control Plane + per-site Gateways + local-policy Endpoint Agents**. Every workstation enforces its own strict local policy before offering compute or shutting down:
 
-1. **Compute (`מבצעת עיבוד` — Blue `#3B82F6`):** Pools idle workstations into a distributed CPU/GPU cluster running real local ONNX multilingual embeddings (`intfloat/multilingual-e5-small`) on synthetic Hebrew enterprise documents.
-2. **Energy Saving (`מצב שינה [סימולציה]` — Gray `#64748B`):** Transitions unneeded or energy-inefficient idle workstations into low-power sleep states (transparently labeled `[סימולציה]` in virtual labs, with opt-in `ALLOW_REAL_OS_SLEEP=true` for designated standalone VMs/PCs).
-3. **User & Operational Priority (`בשימוש משתמש` — Orange `#F59E0B`):** Preempts running compute in **<1 second** with zero data loss whenever a user returns, while permanently protecting critical infrastructure endpoints (`WS-07`).
+1. **Protected (`מוגנות`):** Critical infrastructure (`WS-07`) and excluded organizational roles (`WS-08`, `MANAGER_ROLE`) are strictly **read-only** — never scheduled for compute, never locally shut down, and never included in schedule learning.
+2. **Energy Saving (`חיסכון חשמל` — Weak PCs, e.g., `WS-05`, `WS-06`, `WS-09`):** Local privacy-preserving schedule learning + presence checks trigger a countdown warning and safe local simulated shutdown (`כבויה בהדמיה [סימולציה]`) after work hours. Weak endpoints never accept compute workloads.
+3. **Compute Contribution (`עיבוד בלבד` — Capable PCs, e.g., `WS-01`..`WS-04`, `WS-10`):** When locally confirmed idle, capable workstations emit short-lived signed compute offers to their local **Site Gateway** and execute real local ONNX embeddings (`intfloat/multilingual-e5-small`, 384-dim vectors) with `<1s` local preemption (`״אני חוזר לעבוד״`) and durable per-document result storage.
 
 ---
 
 ## Architecture Highlights
 
-- **Deterministic Operational Control Plane (`backend/app/engines/`):** Telemetry, chunk scheduling, `<1s` cooperative preemption, heartbeat failure recovery, power/cost accounting (`₪0.62/kWh`), Global Kill Switch (`השבתת חירום`), and immutable `PolicyAudit` logging are 100% deterministic code.
-- **Strategic AI Orchestrator (`backend/app/agent_orchestrator/`):** Connects to local **Ollama** (`http://127.0.0.1:11434`, `qwen2.5:7b`, configurable to `qwen2.5:14b` or `3b`) via structured tool calling, with an automatic resilient deterministic Hebrew fallback (`[מצב תכנון מקומי גיבוי]`) so tests and live demos never stall.
-- **Real Local ONNX Workers (`endpoint_agent/`):** Uses `fastembed` (`intfloat/multilingual-e5-small`, 384-dim normalized vectors) in 2-document micro-batches with `threading.Event` preemption checks and real `psutil` telemetry.
-- **Hebrew (RTL) Enterprise Dashboard (`frontend/` → `backend/static/`):** React + TypeScript + Tailwind CSS + Recharts + self-hosted `@fontsource/heebo` with **zero external CDN requests** (served on `http://localhost:8000` in local dev, and over **HTTPS `TCP 443` + `wss://`** via Caddy on ESXi).
+- **Two-Site Hub-and-Spoke Topology:**
+  - **Master Control Plane (`backend/app/`):** FastAPI + PostgreSQL 16 (or SQLite WAL in local dev) + Redis 7 outbox notifications + internal-only Prometheus `/metrics` + Caddy HTTPS (`TCP 443`, `80 -> 443`).
+  - **Site Gateways (`site_gateway/`):** `SITE-A` (`אתר א׳`) and `SITE-B` (`אתר ב׳`) multiplex authenticated endpoint telemetry, offers, assignments, and high-priority cancellations over a single outbound WSS uplink (`/ws/gateway/{site_id}`), enforcing site membership and isolating internal endpoint networks.
+  - **Endpoint Agents (`endpoint_agent/`):** Modular policy, hardware (cgroup v2 + host fallback, verified `0 GPU` in CPU labs), presence, privacy-preserving schedule learner (`Asia/Jerusalem` DST, 15-min coarse buckets), OS-user-scoped local reclaim IPC (`״אני חוזר לעבוד״`), safe `SimulatedPowerProvider` (physical shutdown/sleep hard-disabled in Docker/ESXi lab/dev/CI), and real ONNX `LocalEmbeddingWorker`.
+- **RBAC & Security (`AUTH_MODE=enforced`):**
+  - Hebrew RTL Login Screen supporting `viewer`, `operator`, and `admin` roles with no unrestricted role switcher, plus separate `gateway` and `endpoint` machine tokens / mTLS identities.
+  - Latched Emergency Stop persists across restarts and requires **fresh administrator re-authentication** to release.
+- **Repaired Financial & Accounting Engine (v2):**
+  - Persistent interval-locked energy accounting (survives restarts; tariff changes apply prospectively only; outages lower `coverage_pct` rather than inventing savings).
+  - Strict versioned `/api/energy/simulate` API separating weak-PC shutdown savings, strong-PC incremental compute electricity, infrastructure overhead, offered vs. useful core-hours, and negative net-electricity explanations.
 
 ---
 
@@ -24,42 +30,42 @@
 ### 1. Setup Virtual Environment & Offline Bundle
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt -r endpoint_agent\requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt -r endpoint_agent\requirements.txt -r site_gateway\requirements.txt
 .\.venv\Scripts\python.exe scripts\prepare_offline_bundle.py
 ```
 
-### 2. Launch Control Plane + 10 Local Workers (`WS-01`..`WS-10`)
+### 2. Launch Local Two-Site Demo (`two_site_demo`)
+Starts Master (`:8000`) + Site A Gateway (`:8101`) + Site B Gateway (`:8102`) + 10 site-scoped agents (`WS-01`..`WS-10`):
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start_native_lab.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\start_native_lab.ps1 -Topology two_site_demo -AuthMode enforced
 ```
-Open **`http://localhost:8000`** in your browser.
+Open **`http://127.0.0.1:8000`** and sign in with the printed ephemeral credentials (or credentials configured in your environment).
+*(Legacy single-host mode remains available with default `-Topology local_native`.)*
 
 ### 3. Stop Local Lab Cleanly
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\stop_native_lab.ps1
 ```
 
-### 4. Run Automated Tests
+### 4. Run Automated Checks & Tests
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m bandit -c pyproject.toml -r backend/app endpoint_agent site_gateway data scripts -ll
 ```
 
 ---
 
-## Packaging & Deploying to VMware ESXi (`Mador430-ESX-lab`)
+## Deployment Targets (VMware ESXi)
 
-1. Build the single-file air-gapped transfer archive (`dist/computegrid_esxi_bundle.tar.gz`, ~131 MB including pre-cached ONNX weights, 500 synthetic Hebrew docs, and built frontend):
+1. **Single-Host Two-Site Demo (`docker-compose.two-site-demo.yml`):** Full local/single-host Docker Compose demo with PostgreSQL 16, Redis 7, internal Prometheus, Caddy HTTPS, and isolated `site_a_net` / `site_b_net` internal Docker networks.
+2. **Production 3-VM ESXi Target (`DEPLOY_ESXI_GUIDE.md`):**
+   - **Master VM (`192.168.2.210`):** `docker-compose.master.yml` preserving `https://192-168-2-210.sslip.io/`, Caddy TLS certs (`cg_caddy_data`), SQLite backup (`cg_sqlite_data`), and host Ollama (`qwen2.5:7b`).
+   - **Clean Site A VM (`cg-site-a`):** Clean Ubuntu 24.04 VM running `docker-compose.site.yml --profile site-a` (Gateway + `WS-01`, `WS-02`, `WS-05`, `WS-07`, `WS-09`).
+   - **Clean Site B VM (`cg-site-b`):** Clean Ubuntu 24.04 VM running `docker-compose.site.yml --profile site-b` (Gateway + `WS-03`, `WS-04`, `WS-06`, `WS-08`, `WS-10`).
+3. **Air-Gapped Bundle Packaging:**
    ```powershell
+   .\.venv\Scripts\python.exe scripts\prepare_offline_bundle.py --verify-offline-only
    .\.venv\Scripts\python.exe scripts\package_esxi_bundle.py
    ```
-2. Follow [DEPLOY_ESXI_GUIDE.md](DEPLOY_ESXI_GUIDE.md) for:
-   - **Topology A (15-Min Fast-Start):** Single Ubuntu 24.04 VM (`16 vCPU`, `48 GB RAM`) running Docker Compose (`cg-proxy` Caddy HTTPS on `TCP 443` + `cg-backend` + 10 isolated worker containers) + host Ollama (`qwen2.5:7b`), accessible at `https://192-168-2-210.sslip.io` / `https://192.168.2.210.nip.io`, with automated GHCR CI/CD via `.github/workflows/pr-checks.yml` & `.github/workflows/deploy.yml` (`docker-compose.prod.yml`).
-   - **Topology B (Multi-VM Showcase):** Separate `cg-controller` VM + 8–10 cloned Ubuntu 24.04 endpoint VMs configured via `scripts/install_endpoint_vm.sh`.
-
----
-
-## Credibility & Privacy Safeguards
-
-- **Real Local Inference Only:** Every processed document produces genuine 384-dim ONNX embeddings (`intfloat/multilingual-e5-small`).
-- **Air-Gapped & Private:** Zero cloud LLM calls, zero external font/CSS/JS CDNs, synthetic Hebrew documents only (`synthetic: true`), whitelisted task types only (`rag_embeddings`, `doc_classification`).
-- **Honest Lab Disclosures:** Virtual sleep modes are explicitly labeled `מצב שינה [סימולציה]`, single-host container/process topologies display an explicit CPU-core disclosure banner, and the Enterprise Scale Simulator (`20,000` endpoints → `14.4M` core-hours/month) clearly flags theoretical upper-bound assumptions.
+   Emits `dist/computegrid_esxi_bundle.tar.gz` and `dist/SHA256SUMS.txt` with zero secrets, zero DB files, and zero external CDN links.

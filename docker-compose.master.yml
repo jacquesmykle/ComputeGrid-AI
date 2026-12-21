@@ -1,0 +1,123 @@
+# ComputeGrid AI — Production Master VM Compose (Target VM 1: existing 192.168.2.210)
+# Preserves:
+#   - https://192-168-2-210.sslip.io/ (Caddy TCP 443 + 80 -> 443)
+#   - Existing Docker volumes `cg_caddy_data`, `cg_caddy_config`, and `cg_sqlite_data` (read-only backup mount)
+#   - Host Ollama service (`http://host.docker.internal:11434`, qwen2.5:7b)
+# Runs Master FastAPI Control Plane + PostgreSQL 16 + Redis 7 + internal-only Prometheus (`127.0.0.1:9090`).
+# Site A (`cg-site-a`) and Site B (`cg-site-b`) connect outbound over WSS to `https://192-168-2-210.sslip.io/ws/gateway/{site_id}`.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cg-postgres
+    environment:
+      POSTGRES_DB: computegrid
+      POSTGRES_USER: computegrid
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.master}"
+    volumes:
+      - cg_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U computegrid -d computegrid"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: cg-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - cg_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: cg-prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - cg_prometheus_data:/prometheus
+    restart: unless-stopped
+
+  proxy:
+    image: caddy:2.8-alpine
+    container_name: cg-proxy
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      HTTPS_DOMAIN: "${HTTPS_DOMAIN:-192-168-2-210.sslip.io}"
+      HTTPS_ALT_DOMAIN: "${HTTPS_ALT_DOMAIN:-192.168.2.210.nip.io}"
+      VM_LAN_IP: "${VM_LAN_IP:-192.168.2.210}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - cg_caddy_data:/data
+      - cg_caddy_config:/config
+    restart: unless-stopped
+
+  backend:
+    image: "ghcr.io/${GHCR_OWNER:-jacquesmykle}/computegrid-backend:${IMAGE_TAG:-latest}"
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: cg-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - ./models_cache:/app/models_cache:ro
+      - cg_sqlite_data:/app/legacy_sqlite:ro
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      DATABASE_URL: "postgresql+asyncpg://computegrid:${POSTGRES_PASSWORD}@postgres:5432/computegrid"
+      REDIS_URL: "redis://redis:6379/0"
+      DEPLOYMENT_TOPOLOGY: "esxi_two_site"
+      AUTH_MODE: "enforced"
+      AUTH_SECRET_KEY: "${AUTH_SECRET_KEY:?Set AUTH_SECRET_KEY in .env.master}"
+      VIEWER_USERNAME: "${VIEWER_USERNAME:-viewer}"
+      VIEWER_PASSWORD: "${VIEWER_PASSWORD:?Set VIEWER_PASSWORD in .env.master}"
+      OPERATOR_USERNAME: "${OPERATOR_USERNAME:-operator}"
+      OPERATOR_PASSWORD: "${OPERATOR_PASSWORD:?Set OPERATOR_PASSWORD in .env.master}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env.master}"
+      GATEWAY_TOKENS_JSON: "${GATEWAY_TOKENS_JSON:?Set GATEWAY_TOKENS_JSON in .env.master}"
+      ENDPOINT_TOKEN: "${ENDPOINT_TOKEN:?Set ENDPOINT_TOKEN in .env.master}"
+      LAB_INJECTORS_ENABLED: "${LAB_INJECTORS_ENABLED:-true}"
+      OLLAMA_URL: "${DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}"
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen2.5:7b}"
+      OLLAMA_TIMEOUT_SEC: "${OLLAMA_TIMEOUT_SEC:-60.0}"
+      OLLAMA_REPLAN_TIMEOUT_SEC: "${OLLAMA_REPLAN_TIMEOUT_SEC:-15.0}"
+      OLLAMA_KEEP_ALIVE: "${OLLAMA_KEEP_ALIVE:-24h}"
+      OLLAMA_WARMUP_ON_STARTUP: "${OLLAMA_WARMUP_ON_STARTUP:-true}"
+      CORS_ORIGINS: "${CORS_ORIGINS:-https://192-168-2-210.sslip.io,https://192.168.2.210.nip.io,https://192.168.2.210}"
+      TARIFF_ILS_PER_KWH: "${TARIFF_ILS_PER_KWH:-0.62}"
+      ALLOW_REAL_OS_SLEEP: "false"
+      ALLOW_REAL_OS_SHUTDOWN: "false"
+      OFFLINE_STRICT: "${OFFLINE_STRICT:-false}"
+      TWO_SITE_INVENTORY_PATH: "/app/config/two_site_inventory.json"
+    restart: unless-stopped
+
+volumes:
+  cg_sqlite_data:
+  cg_caddy_data:
+  cg_caddy_config:
+  cg_pg_data:
+  cg_redis_data:
+  cg_prometheus_data:

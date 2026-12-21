@@ -1,4 +1,4 @@
-"""Deterministic Policy Engine — mandatory guardrail gate & immutable audit trail."""
+"""Deterministic Policy Engine — mandatory guardrail gate, latched emergency stop & immutable audit trail."""
 
 from __future__ import annotations
 
@@ -10,10 +10,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.config import settings
-from backend.app.models import Node, PolicyAudit, SystemPolicyState, utcnow
+from backend.app.engines.scheduler import (
+    compute_strictest_power_cap,
+    estimate_node_compute_watts,
+    evaluate_node_eligibility,
+    is_task_type_executable,
+)
+from backend.app.models import Node, PolicyAudit, Site, SystemPolicyState, utcnow
 from backend.app.ws_hub import ws_hub
 
-WHITELISTED_TASK_TYPES = frozenset({"rag_embeddings", "doc_classification"})
 KILL_SWITCH_BLOCKED_ACTIONS = frozenset({"start_job", "dispatch_chunk", "reallocate_job", "sleep_node", "wake_node"})
 
 
@@ -34,8 +39,30 @@ class PolicyVerdict:
         }
 
 
+def serialize_policy_state(state: SystemPolicyState) -> dict[str, Any]:
+    try:
+        acks = json.loads(state.emergency_stop_acks_json or "{}")
+    except Exception:
+        acks = {}
+    return {
+        "kill_switch_active": state.kill_switch_active,
+        "kill_switch_latched_at": state.kill_switch_latched_at.isoformat() if state.kill_switch_latched_at else None,
+        "kill_switch_latched_by": state.kill_switch_latched_by,
+        "emergency_stop_acks": acks,
+        "lab_epoch": state.lab_epoch,
+        "policy_version": state.policy_version,
+        "max_cpu_percent": state.max_cpu_percent,
+        "max_cluster_power_watts": state.max_cluster_power_watts,
+        "max_concurrent_chunks_per_node": state.max_concurrent_chunks_per_node,
+        "tariff_ils_per_kwh": state.tariff_ils_per_kwh,
+        "allow_real_os_sleep": state.allow_real_os_sleep,
+        "allow_real_os_shutdown": state.allow_real_os_shutdown,
+        "updated_at": state.updated_at.isoformat(),
+    }
+
+
 class PolicyEngine:
-    """100% deterministic policy gate evaluated on every mutating AI or API action."""
+    """100% deterministic policy gate sharing the single scheduler eligibility function."""
 
     async def get_state(self, session: AsyncSession) -> SystemPolicyState:
         state = await session.get(SystemPolicyState, 1)
@@ -43,11 +70,14 @@ class PolicyEngine:
             state = SystemPolicyState(
                 id=1,
                 kill_switch_active=False,
+                lab_epoch=1,
+                policy_version="2026.12.v1",
                 max_cpu_percent=settings.max_cpu_percent,
                 max_cluster_power_watts=settings.max_cluster_power_watts,
                 max_concurrent_chunks_per_node=settings.max_concurrent_chunks_per_node,
                 tariff_ils_per_kwh=settings.tariff_ils_per_kwh,
-                allow_real_os_sleep=settings.allow_real_os_sleep,
+                allow_real_os_sleep=False,
+                allow_real_os_shutdown=False,
             )
             session.add(state)
             await session.commit()
@@ -65,6 +95,7 @@ class PolicyEngine:
         tariff_ils_per_kwh: float | None = None,
         allow_real_os_sleep: bool | None = None,
         actor: str = "api_user",
+        actor_role: str = "admin",
     ) -> SystemPolicyState:
         state = await self.get_state(session)
         if max_cpu_percent is not None:
@@ -77,13 +108,16 @@ class PolicyEngine:
             state.max_concurrent_chunks_per_node = max_concurrent_chunks_per_node
         if tariff_ils_per_kwh is not None:
             state.tariff_ils_per_kwh = tariff_ils_per_kwh
+        # Physical OS sleep/shutdown remain strictly disabled in lab/Docker/CI regardless of API call
         if allow_real_os_sleep is not None:
-            state.allow_real_os_sleep = allow_real_os_sleep
+            state.allow_real_os_sleep = False
+        state.allow_real_os_shutdown = False
         state.updated_at = utcnow()
 
         await self._record_audit(
             session,
             actor=actor,
+            actor_role=actor_role,
             action="update_policy_settings",
             target_node_id=None,
             approved=True,
@@ -97,23 +131,11 @@ class PolicyEngine:
                 "max_cpu_percent": state.max_cpu_percent,
                 "max_cluster_power_watts": state.max_cluster_power_watts,
                 "tariff_ils_per_kwh": state.tariff_ils_per_kwh,
-                "allow_real_os_sleep": state.allow_real_os_sleep,
             },
         )
         await session.commit()
         await session.refresh(state)
-        await ws_hub.broadcast_dashboard(
-            "policy_updated",
-            {
-                "kill_switch_active": state.kill_switch_active,
-                "max_cpu_percent": state.max_cpu_percent,
-                "max_cluster_power_watts": state.max_cluster_power_watts,
-                "max_concurrent_chunks_per_node": state.max_concurrent_chunks_per_node,
-                "tariff_ils_per_kwh": state.tariff_ils_per_kwh,
-                "allow_real_os_sleep": state.allow_real_os_sleep,
-                "updated_at": state.updated_at.isoformat(),
-            },
-        )
+        await ws_hub.broadcast_dashboard("policy_updated", serialize_policy_state(state))
         return state
 
     async def set_kill_switch(
@@ -122,39 +144,63 @@ class PolicyEngine:
         active: bool,
         reason: str = "",
         actor: str = "api_user",
+        actor_role: str = "admin",
+        site_acks: dict[str, Any] | None = None,
     ) -> SystemPolicyState:
         state = await self.get_state(session)
+        now = utcnow()
         state.kill_switch_active = active
-        state.updated_at = utcnow()
+        if active:
+            state.kill_switch_latched_at = now
+            state.kill_switch_latched_by = actor
+            state.emergency_stop_acks_json = json.dumps(site_acks or {}, ensure_ascii=False)
+        else:
+            state.kill_switch_latched_at = None
+            state.kill_switch_latched_by = None
+            state.emergency_stop_acks_json = "{}"
+        state.updated_at = now
         reason_he = (
-            f"הופעלה השבתת חירום גלובלית — כל פעולות העיבוד והסוכן נחסמו מיד. {reason}".strip()
+            f"הופעלה עצירת חירום ננעלת (Latched Emergency Stop) — כל ההצעות בוטלו והעיבוד נעצר. {reason}".strip()
             if active
-            else f"בוטלה השבתת חירום גלובלית — המערכת חזרה למצב כשיר. {reason}".strip()
+            else f"שוחררה עצירת חירום באישור מנהל מאומת מחדש ({actor}). {reason}".strip()
         )
         await self._record_audit(
             session,
             actor=actor,
+            actor_role=actor_role,
             action="activate_kill_switch" if active else "deactivate_kill_switch",
             target_node_id=None,
             approved=True,
             rule_name="GLOBAL_KILL_SWITCH",
             reason_he=reason_he,
-            context={"active": active, "reason": reason},
+            context={"active": active, "reason": reason, "latched_by": actor},
         )
         await session.commit()
         await session.refresh(state)
-        await ws_hub.broadcast_dashboard(
-            "policy_updated",
-            {
-                "kill_switch_active": state.kill_switch_active,
-                "max_cpu_percent": state.max_cpu_percent,
-                "max_cluster_power_watts": state.max_cluster_power_watts,
-                "max_concurrent_chunks_per_node": state.max_concurrent_chunks_per_node,
-                "tariff_ils_per_kwh": state.tariff_ils_per_kwh,
-                "allow_real_os_sleep": state.allow_real_os_sleep,
-                "updated_at": state.updated_at.isoformat(),
-            },
-        )
+        await ws_hub.broadcast_dashboard("policy_updated", serialize_policy_state(state))
+        await ws_hub.broadcast_dashboard("emergency_stop_updated", serialize_policy_state(state))
+        return state
+
+    async def record_emergency_stop_ack(
+        self,
+        session: AsyncSession,
+        *,
+        site_id: str,
+        node_id: str | None = None,
+        status: str = "acknowledged",
+    ) -> SystemPolicyState:
+        state = await self.get_state(session)
+        try:
+            acks = json.loads(state.emergency_stop_acks_json or "{}")
+        except Exception:
+            acks = {}
+        key = f"{site_id}:{node_id}" if node_id else site_id
+        acks[key] = {"status": status, "at_utc": utcnow().isoformat()}
+        state.emergency_stop_acks_json = json.dumps(acks, ensure_ascii=False)
+        state.updated_at = utcnow()
+        await session.commit()
+        await session.refresh(state)
+        await ws_hub.broadcast_dashboard("emergency_stop_updated", serialize_policy_state(state))
         return state
 
     async def evaluate(
@@ -164,45 +210,63 @@ class PolicyEngine:
         target_node_id: str | None = None,
         context: dict[str, Any] | None = None,
         actor: str = "ai_orchestrator",
+        actor_role: str = "system",
     ) -> PolicyVerdict:
-        """Evaluate an action deterministically and persist an immutable PolicyAudit entry."""
+        """Evaluate an action deterministically via shared eligibility rules & write immutable PolicyAudit."""
         ctx = context or {}
         state = await self.get_state(session)
+        job_id = ctx.get("job_id")
 
-        # 1. Global Kill Switch check
         if state.kill_switch_active and action in KILL_SWITCH_BLOCKED_ACTIONS:
             return await self._finish(
                 session,
                 actor=actor,
+                actor_role=actor_role,
+                job_id=job_id,
                 action=action,
                 target_node_id=target_node_id,
                 approved=False,
                 rule_name="KILL_SWITCH_ACTIVE",
-                reason_he="הפעולה נחסמה: מתג השבתת החירום הגלובלי (Kill Switch) פעיל.",
+                reason_he="הפעולה נחסמה: עצירת החירום הגלובלית הננעלת (Kill Switch) פעילה.",
                 context=ctx,
             )
 
-        # 2. Whitelisted task types check
         if action in {"start_job", "dispatch_chunk"}:
             task_type = str(ctx.get("task_type", "rag_embeddings"))
-            if task_type not in WHITELISTED_TASK_TYPES:
+            ok_task, task_code, task_he = is_task_type_executable(task_type)
+            if not ok_task:
                 return await self._finish(
                     session,
                     actor=actor,
+                    actor_role=actor_role,
+                    job_id=job_id,
                     action=action,
                     target_node_id=target_node_id,
                     approved=False,
-                    rule_name="WHITELISTED_TASK_TYPE",
-                    reason_he=(
-                        f"הפעולה נחסמה: סוג העבודה '{task_type}' אינו מורשה. "
-                        f"מותרים רק: {', '.join(sorted(WHITELISTED_TASK_TYPES))}."
-                    ),
+                    rule_name=task_code,
+                    reason_he=task_he,
                     context=ctx,
                 )
 
-        # Collect target node(s)
+        # In gateway/two-site mode, remote power commands are disabled (endpoint owns power)
+        if settings.is_gateway_topology and action in {"sleep_node", "wake_node", "shutdown_node"}:
+            return await self._finish(
+                session,
+                actor=actor,
+                actor_role=actor_role,
+                job_id=job_id,
+                action=action,
+                target_node_id=target_node_id,
+                approved=False,
+                rule_name="REMOTE_POWER_CONTROL_DISABLED",
+                reason_he="שליטה מרחוק בחשמל מושבתת בטופולוגיית שערים: כל עמדת קצה מנהלת מקומית את הכיבוי והנוכחות.",
+                context=ctx,
+            )
+
         nodes_result = await session.execute(select(Node))
         all_nodes = {n.node_id: n for n in nodes_result.scalars().all()}
+        sites_result = await session.execute(select(Site))
+        sites_by_id = {s.site_id: s for s in sites_result.scalars().all()}
 
         target_ids: list[str] = []
         if target_node_id:
@@ -211,12 +275,18 @@ class PolicyEngine:
             if nid not in target_ids:
                 target_ids.append(nid)
 
+        allowed_sites = ctx.get("allowed_sites")
+        require_fresh_offer = ctx.get("require_fresh_offer")
+        require_connected = ctx.get("require_connected")
+
         for nid in target_ids:
             node = all_nodes.get(nid)
             if node is None:
                 return await self._finish(
                     session,
                     actor=actor,
+                    actor_role=actor_role,
+                    job_id=job_id,
                     action=action,
                     target_node_id=nid,
                     approved=False,
@@ -225,127 +295,130 @@ class PolicyEngine:
                     context=ctx,
                 )
 
-            # 3. Critical Node Protection (WS-07)
-            if node.is_critical and action in {
-                "sleep_node",
-                "shutdown_node",
-                "dispatch_chunk",
-                "start_job",
-                "reallocate_job",
-            }:
+            # Protected / critical check applies to ALL mutating actions
+            if node.is_critical:
                 return await self._finish(
                     session,
                     actor=actor,
+                    actor_role=actor_role,
+                    site_id=node.site_id,
+                    job_id=job_id,
                     action=action,
                     target_node_id=nid,
                     approved=False,
                     rule_name="CRITICAL_NODE_PROTECTED",
-                    reason_he=(
-                        f"הפעולה נחסמה: העמדה {nid} ({node.display_name_he}) מסומנת כעמדה קריטית מוגנת "
-                        f"ואסורה לשינה, כיבוי או העמסת עיבוד."
-                    ),
+                    reason_he=f"הפעולה נחסמה: העמדה {nid} ({node.display_name_he}) מסומנת כקריטית מוגנת.",
                     context=ctx,
                 )
-
-            # 4. Absolute User Priority
-            if node.status == "user_active" and action in {
-                "sleep_node",
-                "shutdown_node",
-                "dispatch_chunk",
-                "start_job",
-                "reallocate_job",
-            }:
+            if node.policy_group == "protected" or node.protection_reason:
                 return await self._finish(
                     session,
                     actor=actor,
+                    actor_role=actor_role,
+                    site_id=node.site_id,
+                    job_id=job_id,
                     action=action,
                     target_node_id=nid,
                     approved=False,
-                    rule_name="USER_PRIORITY_PROTECTED",
-                    reason_he=(
-                        f"הפעולה נחסמה: העמדה {nid} נמצאת כעת בשימוש משתמש פעיל. "
-                        f"מדיניות הארגון מעניקה קדימות מוחלטת למשתמש."
-                    ),
+                    rule_name=node.protection_reason or "PROTECTED_WORKSTATION",
+                    reason_he=f"הפעולה נחסמה: העמדה {nid} מוגנת במדיניות ({node.protection_reason or 'protected'}).",
                     context=ctx,
                 )
 
-            # 5. Offline / Error protection
-            if node.status in {"offline", "error"} and action in {
-                "dispatch_chunk",
-                "sleep_node",
-                "wake_node",
-            }:
-                return await self._finish(
-                    session,
-                    actor=actor,
-                    action=action,
-                    target_node_id=nid,
-                    approved=False,
-                    rule_name="NODE_UNAVAILABLE",
-                    reason_he=f"הפעולה נחסמה: העמדה {nid} במצב {node.status} ואינה זמינה.",
-                    context=ctx,
+            if action in {"start_job", "dispatch_chunk", "reallocate_job"}:
+                elig = evaluate_node_eligibility(
+                    node=node,
+                    site=sites_by_id.get(node.site_id),
+                    policy=state,
+                    task_type=str(ctx.get("task_type", "rag_embeddings")),
+                    allowed_sites=allowed_sites,
+                    require_fresh_offer=require_fresh_offer,
+                    require_connected=require_connected,
                 )
-
-            # 6. Per-node resource & concurrency caps on dispatch
-            if action == "dispatch_chunk":
-                if node.status == "sleep":
+                if not elig.eligible and not (
+                    action == "reallocate_job"
+                    and elig.reason_code == "CONCURRENCY_CAP_EXCEEDED"
+                    and job_id is not None
+                    and node.active_job_id == job_id
+                ):
                     return await self._finish(
                         session,
                         actor=actor,
+                        actor_role=actor_role,
+                        site_id=node.site_id,
+                        job_id=job_id,
                         action=action,
                         target_node_id=nid,
                         approved=False,
-                        rule_name="NODE_IN_SLEEP",
-                        reason_he=f"הפעולה נחסמה: העמדה {nid} במצב שינה ויש להעיר אותה תחילה.",
+                        rule_name=elig.reason_code,
+                        reason_he=elig.reason_he,
                         context=ctx,
                     )
-                if node.active_chunk_id is not None and state.max_concurrent_chunks_per_node <= 1:
+            else:
+                # Legacy sleep/wake guards (non-gateway mode only)
+                if node.policy_group == "compute_only" and action in {"sleep_node", "shutdown_node"}:
                     return await self._finish(
                         session,
                         actor=actor,
+                        actor_role=actor_role,
+                        site_id=node.site_id,
+                        job_id=job_id,
                         action=action,
                         target_node_id=nid,
                         approved=False,
-                        rule_name="CONCURRENCY_CAP_EXCEEDED",
-                        reason_he=(
-                            f"הפעולה נחסמה: העמדה {nid} כבר מבצעת מקטע פעיל "
-                            f"(מגבלה: {state.max_concurrent_chunks_per_node} מקטעים במקביל)."
-                        ),
+                        rule_name="COMPUTE_ONLY_NO_AUTO_POWER_OFF",
+                        reason_he=f"הפעולה נחסמה: העמדה {nid} מוגדרת compute_only ואסורה לכיבוי או שינה אוטומטית.",
                         context=ctx,
                     )
-                if node.status != "processing" and node.cpu_percent > state.max_cpu_percent:
+                if node.status == "user_active":
                     return await self._finish(
                         session,
                         actor=actor,
+                        actor_role=actor_role,
+                        site_id=node.site_id,
+                        job_id=job_id,
                         action=action,
                         target_node_id=nid,
                         approved=False,
-                        rule_name="CPU_CAP_EXCEEDED",
-                        reason_he=(
-                            f"הפעולה נחסמה: ניצולת המעבד בעמדה {nid} ({node.cpu_percent:.0f}%) "
-                            f"חוצה את הסף המותר ({state.max_cpu_percent:.0f}%)."
-                        ),
+                        rule_name="USER_PRIORITY_PROTECTED",
+                        reason_he=f"הפעולה נחסמה: העמדה {nid} בשימוש משתמש פעיל.",
+                        context=ctx,
+                    )
+                if node.status in {"offline", "error"}:
+                    return await self._finish(
+                        session,
+                        actor=actor,
+                        actor_role=actor_role,
+                        site_id=node.site_id,
+                        job_id=job_id,
+                        action=action,
+                        target_node_id=nid,
+                        approved=False,
+                        rule_name="NODE_UNAVAILABLE",
+                        reason_he=f"הפעולה נחסמה: העמדה {nid} מנותקת.",
                         context=ctx,
                     )
 
-        # 7. Cluster Power Cap enforcement
-        effective_power_cap = ctx.get("power_cap_watts")
-        if effective_power_cap is None:
-            effective_power_cap = state.max_cluster_power_watts
-
+        # Strictest applicable power cap check (job vs site vs fleet)
+        effective_power_cap = compute_strictest_power_cap(
+            policy_cap=state.max_cluster_power_watts,
+            job_cap=ctx.get("power_cap_watts"),
+        )
         if effective_power_cap is not None and action in {"dispatch_chunk", "start_job", "wake_node"}:
             projected_watts = self._estimate_projected_cluster_watts(all_nodes, action, target_ids)
             if projected_watts > effective_power_cap + 1e-6:
                 return await self._finish(
                     session,
                     actor=actor,
+                    actor_role=actor_role,
+                    job_id=job_id,
                     action=action,
                     target_node_id=target_node_id or (target_ids[0] if target_ids else None),
                     approved=False,
                     rule_name="CLUSTER_POWER_CAP_EXCEEDED",
                     reason_he=(
-                        f"הפעולה נחסמה: ההספק החזוי של האשכול ({projected_watts:.0f}W) "
-                        f"חורג ממגבלת ההספק הפעילה ({effective_power_cap:.0f}W)."
+                        f"הפעולה נחסמה: ההספק החזוי ({projected_watts:.0f}W) חורג ממגבלת ההספק "
+                        f"המחמירה הפעילה ({effective_power_cap:.0f}W)."
                     ),
                     context={
                         **ctx,
@@ -354,11 +427,42 @@ class PolicyEngine:
                     },
                 )
 
-        # Approved
+        # Site-level cap check
+        if action in {"dispatch_chunk", "start_job"} and target_ids:
+            by_site: dict[str, list[str]] = {}
+            for nid in target_ids:
+                by_site.setdefault(all_nodes[nid].site_id, []).append(nid)
+            for sid, site_target_ids in by_site.items():
+                site_obj = sites_by_id.get(sid)
+                if site_obj and site_obj.max_power_watts is not None:
+                    site_nodes = {nid: n for nid, n in all_nodes.items() if n.site_id == sid}
+                    site_proj = self._estimate_projected_cluster_watts(site_nodes, action, site_target_ids)
+                    if site_proj > site_obj.max_power_watts + 1e-6:
+                        return await self._finish(
+                            session,
+                            actor=actor,
+                            actor_role=actor_role,
+                            site_id=sid,
+                            job_id=job_id,
+                            action=action,
+                            target_node_id=site_target_ids[0],
+                            approved=False,
+                            rule_name="SITE_POWER_CAP_EXCEEDED",
+                            reason_he=(
+                                f"הפעולה נחסמה: ההספק החזוי באתר {sid} ({site_proj:.0f}W) "
+                                f"חורג מתקציב האתר ({site_obj.max_power_watts:.0f}W)."
+                            ),
+                            context={**ctx, "site_projected_watts": round(site_proj, 1)},
+                        )
+
         target_label = target_node_id or (", ".join(target_ids) if target_ids else "כלל האשכול")
+        first_site = all_nodes[target_ids[0]].site_id if target_ids and target_ids[0] in all_nodes else None
         return await self._finish(
             session,
             actor=actor,
+            actor_role=actor_role,
+            site_id=first_site,
+            job_id=job_id,
             action=action,
             target_node_id=target_node_id,
             approved=True,
@@ -369,21 +473,20 @@ class PolicyEngine:
 
     def _estimate_projected_cluster_watts(
         self,
-        all_nodes: dict[str, Node],
+        nodes_map: dict[str, Node],
         action: str,
         target_ids: list[str],
     ) -> float:
         total = 0.0
         target_set = set(target_ids)
-        for nid, node in all_nodes.items():
-            if node.status in {"offline", "error"}:
+        for nid, node in nodes_map.items():
+            if node.status in {"offline", "error"} or node.connection_state == "offline":
                 continue
             if nid in target_set:
                 if action == "wake_node":
                     total += node.idle_watts
                 elif action in {"dispatch_chunk", "start_job"}:
-                    # Expected processing wattage under max_cpu_percent (~80% load)
-                    total += node.idle_watts + (node.load_watts - node.idle_watts) * 0.78
+                    total += estimate_node_compute_watts(node)
                 else:
                     total += node.estimated_watts
             else:
@@ -400,16 +503,24 @@ class PolicyEngine:
         approved: bool,
         rule_name: str,
         reason_he: str,
+        actor_role: str = "system",
+        site_id: str | None = None,
+        job_id: str | None = None,
         context: dict[str, Any] | None = None,
     ) -> PolicyAudit:
+        # Strip raw document text or user activity history from audit context
+        safe_ctx = {k: v for k, v in (context or {}).items() if k not in {"documents", "goal_text_he", "raw_text"}}
         audit = PolicyAudit(
             actor=actor,
+            actor_role=actor_role,
+            site_id=site_id,
+            job_id=job_id,
             action=action,
             target_node_id=target_node_id,
             verdict="approved" if approved else "blocked",
             rule_name=rule_name,
             reason_he=reason_he,
-            context_json=json.dumps(context or {}, ensure_ascii=False),
+            context_json=json.dumps(safe_ctx, ensure_ascii=False),
         )
         session.add(audit)
         await session.flush()
@@ -425,11 +536,17 @@ class PolicyEngine:
         approved: bool,
         rule_name: str,
         reason_he: str,
+        actor_role: str = "system",
+        site_id: str | None = None,
+        job_id: str | None = None,
         context: dict[str, Any] | None = None,
     ) -> PolicyVerdict:
         audit = await self._record_audit(
             session,
             actor=actor,
+            actor_role=actor_role,
+            site_id=site_id,
+            job_id=job_id,
             action=action,
             target_node_id=target_node_id,
             approved=approved,
@@ -444,6 +561,9 @@ class PolicyEngine:
                 "id": audit.id,
                 "timestamp": audit.timestamp.isoformat(),
                 "actor": audit.actor,
+                "actor_role": audit.actor_role,
+                "site_id": audit.site_id,
+                "job_id": audit.job_id,
                 "action": audit.action,
                 "target_node_id": audit.target_node_id,
                 "verdict": audit.verdict,

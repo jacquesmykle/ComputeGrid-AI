@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   backend-checks:
-    name: Backend Lint, Security & Tests
+    name: Backend, Gateway & Agent Lint, Security & Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -32,11 +32,12 @@ jobs:
           cache-dependency-path: |
             backend/requirements.txt
             endpoint_agent/requirements.txt
+            site_gateway/requirements.txt
 
       - name: Install dependencies and lint/security tools
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt -r endpoint_agent/requirements.txt ruff bandit pip-audit
+          pip install -r backend/requirements.txt -r endpoint_agent/requirements.txt -r site_gateway/requirements.txt ruff bandit pip-audit
 
       - name: Ruff lint check (style, bugs & security rules)
         run: ruff check .
@@ -45,15 +46,22 @@ jobs:
         run: ruff format --check .
 
       - name: Bandit static security scan
-        run: bandit -c pyproject.toml -r backend/app endpoint_agent data scripts -ll
+        run: bandit -c pyproject.toml -r backend/app endpoint_agent site_gateway data scripts -ll
 
       - name: Python dependency vulnerability audit
-        run: pip-audit -r backend/requirements.txt -r endpoint_agent/requirements.txt
+        run: pip-audit -r backend/requirements.txt -r endpoint_agent/requirements.txt -r site_gateway/requirements.txt
+
+      - name: Cache ONNX multilingual-e5-small model for CI tests
+        uses: actions/cache@v4
+        with:
+          path: models_cache
+          key: onnx-e5-small-v1
 
       - name: Run pytest suite
         env:
           OLLAMA_URL: http://127.0.0.1:11434
           ALLOW_REAL_OS_SLEEP: "false"
+          ALLOW_REAL_OS_SHUTDOWN: "false"
         run: python -m pytest -v
 
   frontend-checks:
@@ -88,11 +96,32 @@ jobs:
         run: npm run build
 
   security-scan:
-    name: Secret & Config Security Scan
+    name: Secret, Compose & Config Security Scan
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Validate Docker Compose manifests
+        env:
+          POSTGRES_PASSWORD: ci-validation-placeholder
+          AUTH_SECRET_KEY: ci-validation-placeholder
+          VIEWER_PASSWORD: ci-validation-placeholder
+          OPERATOR_PASSWORD: ci-validation-placeholder
+          ADMIN_PASSWORD: ci-validation-placeholder
+          GATEWAY_TOKENS_JSON: '{"SITE-A":"ci-a","SITE-B":"ci-b"}'
+          SITE_A_GATEWAY_TOKEN: ci-a
+          SITE_B_GATEWAY_TOKEN: ci-b
+          SITE_ID: SITE-A
+          GATEWAY_TOKEN: ci-a
+          ENDPOINT_TOKEN: ci-ep
+        run: |
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.prod.yml config -q
+          docker compose -f docker-compose.two-site-demo.yml config -q
+          docker compose -f docker-compose.master.yml config -q
+          docker compose -f docker-compose.site.yml --profile site-a config -q
+          docker compose -f docker-compose.site.yml --profile site-b config -q
 
       - name: Trivy secret & misconfiguration scan
         uses: aquasecurity/trivy-action@v0.36.0

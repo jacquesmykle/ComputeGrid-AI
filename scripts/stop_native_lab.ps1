@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Cleanly stops all local ComputeGrid AI backend and endpoint_agent processes.
+    Cleanly stops all local ComputeGrid AI backend, site_gateway, and endpoint_agent processes.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\stop_native_lab.ps1
@@ -18,6 +18,15 @@ $Data = Get-Content -Path $PidFile -Raw -Encoding UTF8 | ConvertFrom-Json
 
 if ($Data.agents) {
     foreach ($prop in $Data.agents.PSObject.Properties) {
+        $procId = [int]$prop.Value
+        if ($procId -gt 0) {
+            Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if ($Data.gateways) {
+    foreach ($prop in $Data.gateways.PSObject.Properties) {
         $procId = [int]$prop.Value
         if ($procId -gt 0) {
             Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue

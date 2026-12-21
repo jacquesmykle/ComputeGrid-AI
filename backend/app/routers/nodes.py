@@ -1,81 +1,95 @@
-"""Nodes router — registration, heartbeats, detail view, power control, and judge chaos/demo injectors."""
+"""Nodes router — registration, heartbeats with offers/policy axes, detail view & controlled lab actions."""
 
 from __future__ import annotations
 
-from datetime import UTC, timedelta
+import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.auth import (
+    AuthPrincipal,
+    require_endpoint_or_gateway,
+    require_lab_operator,
+    require_operator,
+    require_viewer,
+)
+from backend.app.config import settings
 from backend.app.database import get_db
 from backend.app.engines.compute_engine import compute_engine, serialize_node
 from backend.app.engines.energy_engine import energy_engine
-from backend.app.models import Chunk, Node, PolicyAudit, utcnow
+from backend.app.engines.policy_engine import policy_engine
+from backend.app.models import Chunk, ComputeOffer, Node, PolicyAudit, utcnow
 from backend.app.schemas import NodeHeartbeatRequest, NodePowerRequest, NodeRegisterRequest
 from backend.app.ws_hub import ws_hub
 
 router = APIRouter(prefix="/api/nodes", tags=["nodes"])
 
 
-@router.get("")
-async def list_nodes(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
-    res = await db.execute(select(Node).order_by(Node.node_id.asc()))
-    return [serialize_node(n) for n in res.scalars().all()]
-
-
-@router.post("/reset-lab")
-async def reset_lab(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    nodes = await compute_engine.reset_lab_to_baseline(db)
-    await energy_engine.record_snapshot(db)
-    return {
-        "ok": True,
-        "lab_epoch": compute_engine.lab_epoch,
-        "message_he": "המעבדה אופסה בהצלחה למצב הבסיס (6 זמינות / 3 בשימוש משתמש / 1 בשינה).",
-        "nodes": [serialize_node(n) for n in nodes],
-    }
-
-
-@router.post("/register")
-async def register_node(
-    req: NodeRegisterRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
+async def apply_node_registration(db: AsyncSession, req: NodeRegisterRequest) -> dict[str, Any]:
+    """Shared node registration logic used by both HTTP endpoint and Site Gateway WSS frames."""
     node = await db.get(Node, req.node_id)
     now = utcnow()
+    policy_state = await policy_engine.get_state(db)
     if node is None:
-        init_state = req.initial_state or "available"
+        # Unenrolled self-registration CANNOT self-grant compute or shutdown privileges!
+        init_state = req.initial_state or "user_active"
         idle_w = req.idle_watts or 35.0
         load_w = req.load_watts or 95.0
         sleep_w = req.sleep_watts or 4.0
+        off_w = req.off_watts or 2.0
         cpu_pct = 28.0 if init_state == "user_active" else (0.0 if init_state == "sleep" else 7.0)
         node = Node(
             node_id=req.node_id,
+            site_id=req.site_id or "SITE-LOCAL",
             display_name_he=req.display_name_he or f"עמדת קצה {req.node_id}",
             status=init_state,
             initial_state=init_state,
+            policy_group="protected" if req.is_critical else "unclassified",
+            hardware_class=req.hardware_class or "unknown",
+            protection_reason=req.protection_reason or ("CRITICAL_OPERATIONS" if req.is_critical else None),
+            policy_version=req.policy_version or "unenrolled",
+            boot_session_id=req.boot_session_id,
             cpu_cores=req.cpu_cores or 4,
             ram_gb=req.ram_gb or 16,
-            gpu_profile=req.gpu_profile,
+            enforceable_cpu_cores=req.enforceable_cpu_cores or 2.0,
+            enforceable_ram_gb=req.enforceable_ram_gb or 4.0,
+            gpu_profile=None,
+            modeled_gpu_label=req.modeled_gpu_label,
+            verified_gpu_count=req.verified_gpu_count,
             idle_watts=idle_w,
             load_watts=load_w,
             sleep_watts=sleep_w,
-            efficiency_tier=req.efficiency_tier or "Standard",
+            off_watts=off_w,
+            efficiency_tier=req.efficiency_tier or "Unclassified",
             is_critical=bool(req.is_critical),
-            power_mode_simulated=req.power_mode_simulated,
+            power_mode_simulated=True,
             cpu_percent=cpu_pct,
             estimated_watts=energy_engine.calculate_node_watts(init_state, idle_w, load_w, sleep_w, cpu_pct),
             connected=True,
+            connection_state="connected",
             last_heartbeat_at=now,
         )
         db.add(node)
     else:
         node.connected = True
+        node.connection_state = "connected"
         node.last_heartbeat_at = now
+        if req.boot_session_id:
+            node.boot_session_id = req.boot_session_id
+        if req.enforceable_cpu_cores is not None:
+            node.enforceable_cpu_cores = req.enforceable_cpu_cores
+        if req.enforceable_ram_gb is not None:
+            node.enforceable_ram_gb = req.enforceable_ram_gb
+        node.verified_gpu_count = req.verified_gpu_count
         if node.status == "offline":
             node.status = node.initial_state
-        node.power_mode_simulated = req.power_mode_simulated
+            node.power_state = "on"
+        node.power_mode_simulated = True
         node.updated_at = now
 
     await db.commit()
@@ -84,13 +98,233 @@ async def register_node(
     return {
         "ok": True,
         "node_id": node.node_id,
+        "site_id": node.site_id,
         "status": node.status,
+        "policy_group": node.policy_group,
         "lab_epoch": compute_engine.lab_epoch,
+        "kill_switch_active": policy_state.kill_switch_active,
     }
 
 
+async def apply_node_heartbeat(db: AsyncSession, node_id: str, req: NodeHeartbeatRequest) -> dict[str, Any]:
+    """Shared node heartbeat & offer upsert logic used by HTTP and Site Gateway WSS frames."""
+    node = await db.get(Node, node_id)
+    if node is None:
+        raise HTTPException(status_code=404, detail="העמדה אינה רשומה")
+
+    now = utcnow()
+    policy_state = await policy_engine.get_state(db)
+    node.connected = True
+    node.connection_state = "connected"
+    node.last_heartbeat_at = now
+
+    if req.seq is not None and req.seq > node.last_seq:
+        node.last_seq = req.seq
+    if req.boot_session_id:
+        node.boot_session_id = req.boot_session_id
+
+    # Protected nodes stay strictly protected regardless of incoming telemetry
+    is_protected = node.policy_group == "protected" or node.is_critical or bool(node.protection_reason)
+
+    node.cpu_percent = 0.0 if is_protected else req.cpu_percent
+    node.ram_percent = 0.0 if is_protected else req.ram_percent
+    node.temperature_c = req.temperature_c
+    node.power_mode_simulated = True
+
+    if req.enforceable_cpu_cores is not None:
+        node.enforceable_cpu_cores = req.enforceable_cpu_cores
+    if req.enforceable_ram_gb is not None:
+        node.enforceable_ram_gb = req.enforceable_ram_gb
+    if req.verified_gpu_count is not None:
+        node.verified_gpu_count = req.verified_gpu_count
+    if req.telemetry_source:
+        node.telemetry_source = req.telemetry_source
+    if req.presence_state:
+        node.presence_state = "active" if is_protected else req.presence_state
+    if req.power_state and not is_protected:
+        node.power_state = req.power_state
+    if req.execution_state and not is_protected:
+        node.execution_state = req.execution_state
+    if req.schedule_confidence_band and not is_protected:
+        node.schedule_confidence_band = req.schedule_confidence_band
+    if req.forecast_window is not None and not is_protected:
+        node.forecast_window_json = json.dumps(req.forecast_window, ensure_ascii=False)
+    if req.local_decision and isinstance(req.local_decision, dict):
+        node.last_decision_code = str(req.local_decision.get("reason_code", "")) or node.last_decision_code
+        node.last_decision_reason_he = str(req.local_decision.get("reason_he", "")) or node.last_decision_reason_he
+    if req.shutdown_warning_he is not None:
+        node.shutdown_warning_he = req.shutdown_warning_he
+    if req.local_override_state is not None:
+        node.local_override_state = req.local_override_state
+
+    if req.status and not is_protected:
+        if node.status == "offline" or node.active_chunk_id is None:
+            node.status = req.status
+    elif is_protected:
+        node.status = "user_active"
+        node.power_state = "on"
+
+    # Process local ComputeOffer strictly for eligible compute_only nodes when emergency stop is NOT latched
+    offer_data = req.offer
+    if (
+        offer_data
+        and isinstance(offer_data, dict)
+        and not is_protected
+        and node.policy_group == "compute_only"
+        and not policy_state.kill_switch_active
+    ):
+        oid = str(offer_data.get("offer_id", f"OFR-{node_id}"))
+        exp_raw = offer_data.get("expires_at_utc")
+        try:
+            exp_dt = (
+                datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+                if exp_raw
+                else (now + timedelta(seconds=settings.offer_ttl_sec))
+            )
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=UTC)
+        except Exception:
+            exp_dt = now + timedelta(seconds=settings.offer_ttl_sec)
+        ofr_cores = float(offer_data.get("cpu_cores", node.enforceable_cpu_cores))
+        ofr_ram = float(offer_data.get("ram_gb", 1.5))
+
+        node.offer_active = exp_dt > now and ofr_cores > 0
+        node.offer_id = oid if node.offer_active else None
+        node.offer_expires_at = exp_dt if node.offer_active else None
+        node.offered_cpu_cores = ofr_cores if node.offer_active else 0.0
+        node.offered_ram_gb = ofr_ram if node.offer_active else 0.0
+
+        existing_ofr = await db.get(ComputeOffer, oid)
+        if existing_ofr is None and node.offer_active:
+            db.add(
+                ComputeOffer(
+                    offer_id=oid,
+                    site_id=node.site_id,
+                    node_id=node.node_id,
+                    policy_version=node.policy_version,
+                    cpu_cores=ofr_cores,
+                    ram_gb=ofr_ram,
+                    verified_gpu_count=node.verified_gpu_count,
+                    status="active",
+                    expires_at=exp_dt,
+                )
+            )
+        elif existing_ofr is not None:
+            existing_ofr.expires_at = exp_dt
+            existing_ofr.cpu_cores = ofr_cores
+            existing_ofr.ram_gb = ofr_ram
+            existing_ofr.updated_at = now
+    elif req.offer is None and settings.is_gateway_topology:
+        # Agent did not include an active offer -> clear active offer!
+        node.offer_active = False
+        node.offer_id = None
+        node.offer_expires_at = None
+        node.offered_cpu_cores = 0.0
+        node.offered_ram_gb = 0.0
+
+    # Self-healing orphan-chunk recovery
+    requeue_needed = False
+    if node.status == "processing" and node.active_chunk_id and req.active_chunk_id is None:
+        orphan = await db.get(Chunk, node.active_chunk_id)
+        if orphan and orphan.status == "assigned" and orphan.assigned_at is not None:
+            assigned_ts = (
+                orphan.assigned_at.replace(tzinfo=UTC) if orphan.assigned_at.tzinfo is None else orphan.assigned_at
+            )
+            if (now - assigned_ts) > timedelta(seconds=4.0):
+                orphan.status = "pending"
+                orphan.assigned_node_id = None
+                orphan.current_attempt_id = None
+                orphan.lease_id = None
+                orphan.assigned_at = None
+                node.active_chunk_id = None
+                node.active_job_id = None
+                node.status = "available"
+                requeue_needed = True
+
+    node.estimated_watts = energy_engine.calculate_node_watts(
+        node.status,
+        node.idle_watts,
+        node.load_watts,
+        node.sleep_watts,
+        node.cpu_percent,
+        power_state=node.power_state,
+        off_watts=node.off_watts,
+    )
+    node.updated_at = now
+    await db.commit()
+
+    if requeue_needed or node.offer_active:
+        await compute_engine.dispatch_pending_chunks(db)
+
+    await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
+    pending = await ws_hub.drain_pending_commands(node_id)
+    return {
+        "ok": True,
+        "status": node.status,
+        "lab_epoch": compute_engine.lab_epoch,
+        "kill_switch_active": policy_state.kill_switch_active,
+        "pending_commands": pending,
+    }
+
+
+@router.get("")
+async def list_nodes(
+    site_id: str | None = None,
+    _principal: AuthPrincipal = Depends(require_viewer),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    q = select(Node).order_by(Node.node_id.asc())
+    if site_id and site_id != "ALL":
+        q = q.where(Node.site_id == site_id)
+    res = await db.execute(q)
+    return [serialize_node(n) for n in res.scalars().all()]
+
+
+@router.post("/reset-lab")
+async def reset_lab(
+    _principal: AuthPrincipal = Depends(require_lab_operator),
+    db: AsyncSession = Depends(get_db),
+) -> Any:
+    ok, nodes, msg = await compute_engine.reset_lab_to_baseline(db)
+    if not ok:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "rule_name": "KILL_SWITCH_LATCHED",
+                "message_he": msg,
+                "reason_he": msg,
+            },
+        )
+    await energy_engine.record_snapshot(db)
+    return {
+        "ok": True,
+        "lab_epoch": compute_engine.lab_epoch,
+        "message_he": msg,
+        "nodes": [serialize_node(n) for n in nodes],
+    }
+
+
+@router.post("/register")
+async def register_node(
+    req: NodeRegisterRequest,
+    _principal: AuthPrincipal = Depends(require_endpoint_or_gateway),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if settings.is_gateway_topology and _principal.role == "endpoint":
+        raise HTTPException(
+            status_code=403,
+            detail="במצב שני אתרים על סוכנים להתחבר דרך שער האתר שלהם בלבד (אין עקיפה ישירה ל-Master).",
+        )
+    return await apply_node_registration(db, req)
+
+
 @router.get("/{node_id}")
-async def get_node_detail(node_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def get_node_detail(
+    node_id: str,
+    _principal: AuthPrincipal = Depends(require_viewer),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     node = await db.get(Node, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="העמדה לא נמצאה")
@@ -111,6 +345,7 @@ async def get_node_detail(node_id: str, db: AsyncSession = Depends(get_db)) -> d
                 "id": c.id,
                 "job_id": c.job_id,
                 "doc_count": c.doc_count,
+                "completed_docs_in_chunk": c.completed_docs_in_chunk,
                 "status": c.status,
                 "embedding_dim": c.embedding_dim,
                 "processing_time_ms": c.processing_time_ms,
@@ -123,6 +358,7 @@ async def get_node_detail(node_id: str, db: AsyncSession = Depends(get_db)) -> d
             {
                 "id": a.id,
                 "timestamp": a.timestamp.isoformat(),
+                "actor": a.actor,
                 "action": a.action,
                 "verdict": a.verdict,
                 "rule_name": a.rule_name,
@@ -137,90 +373,72 @@ async def get_node_detail(node_id: str, db: AsyncSession = Depends(get_db)) -> d
 async def node_heartbeat(
     node_id: str,
     req: NodeHeartbeatRequest,
+    _principal: AuthPrincipal = Depends(require_endpoint_or_gateway),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    node = await db.get(Node, node_id)
-    if node is None:
-        raise HTTPException(status_code=404, detail="העמדה אינה רשומה")
-
-    now = utcnow()
-    node.connected = True
-    node.last_heartbeat_at = now
-    node.cpu_percent = req.cpu_percent
-    node.ram_percent = req.ram_percent
-    node.temperature_c = req.temperature_c
-    node.power_mode_simulated = req.power_mode_simulated
-    if node.status == "offline":
-        node.status = req.status or node.initial_state
-
-    # Self-healing orphan-chunk recovery: if controller thinks node is processing a chunk
-    # assigned >4s ago, yet worker heartbeat reports idle (active_chunk_id is None), requeue cleanly.
-    requeue_needed = False
-    if node.status == "processing" and node.active_chunk_id and req.active_chunk_id is None:
-        orphan = await db.get(Chunk, node.active_chunk_id)
-        if orphan and orphan.status == "assigned" and orphan.assigned_at is not None:
-            assigned_ts = (
-                orphan.assigned_at.replace(tzinfo=UTC) if orphan.assigned_at.tzinfo is None else orphan.assigned_at
-            )
-            if (now - assigned_ts) > timedelta(seconds=4.0):
-                orphan.status = "pending"
-                orphan.assigned_node_id = None
-                orphan.assigned_at = None
-                node.active_chunk_id = None
-                node.active_job_id = None
-                node.status = "available"
-                requeue_needed = True
-
-    node.estimated_watts = energy_engine.calculate_node_watts(
-        node.status, node.idle_watts, node.load_watts, node.sleep_watts, node.cpu_percent
-    )
-    node.updated_at = now
-    await db.commit()
-
-    if requeue_needed:
-        await compute_engine.dispatch_pending_chunks(db)
-
-    await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
-    pending = await ws_hub.drain_pending_commands(node_id)
-    return {
-        "ok": True,
-        "status": node.status,
-        "lab_epoch": compute_engine.lab_epoch,
-        "pending_commands": pending,
-    }
+    if settings.is_gateway_topology and _principal.role == "endpoint":
+        raise HTTPException(
+            status_code=403,
+            detail="במצב שני אתרים יש לשלוח פעימות לב דרך שער האתר בלבד.",
+        )
+    return await apply_node_heartbeat(db, node_id, req)
 
 
 @router.post("/{node_id}/power")
 async def set_node_power(
     node_id: str,
     req: NodePowerRequest,
+    principal: AuthPrincipal = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
+) -> Any:
+    if settings.is_gateway_topology:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "disabled": True,
+                "verdict": "blocked",
+                "rule_name": "REMOTE_POWER_CONTROL_DISABLED",
+                "reason_he": (
+                    "שליטה מרחוק בחשמל מושבתת בטופולוגיית שני האתרים. "
+                    "כל עמדת קצה מחליטה מקומית על כיבוי בהדמיה [סימולציה] בהתאם למדיניות ולנוכחות."
+                ),
+            },
+        )
     target = "sleep" if req.target_state == "sleep" else "wake"
     return await compute_engine.set_node_power_state(
         db,
         node_id=node_id,
         target_state=target,
         reason=req.reason,
-        actor="api_user",
+        actor=principal.username,
+        actor_role=principal.role,
     )
 
 
 @router.post("/{node_id}/simulate/user-return")
-async def simulate_user_return(node_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
-    result = await compute_engine.handle_user_return(db, node_id)
+async def simulate_user_return(
+    node_id: str,
+    _principal: AuthPrincipal = Depends(require_lab_operator),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    result = await compute_engine.handle_user_return(db, node_id, reason_code="LOCAL_USER_RECLAIM")
     if not result.get("ok"):
         raise HTTPException(status_code=404, detail="העמדה לא נמצאה")
     return result
 
 
 @router.post("/{node_id}/simulate/offline")
-async def simulate_node_offline(node_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def simulate_node_offline(
+    node_id: str,
+    _principal: AuthPrincipal = Depends(require_lab_operator),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     result = await compute_engine.handle_node_offline(
         db,
         node_id,
         notify_agent_crash=True,
-        reason="הזרקת נפילת עמדה מלוח ההדגמה",
+        reason="הזרקת נפילת עמדה מלוח המעבדה",
     )
     if not result.get("ok"):
         raise HTTPException(status_code=404, detail="העמדה לא נמצאה")
@@ -228,19 +446,40 @@ async def simulate_node_offline(node_id: str, db: AsyncSession = Depends(get_db)
 
 
 @router.post("/{node_id}/simulate/available")
-async def simulate_node_available(node_id: str, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def simulate_node_available(
+    node_id: str,
+    _principal: AuthPrincipal = Depends(require_lab_operator),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
     node = await db.get(Node, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="העמדה לא נמצאה")
+    if node.policy_group == "protected" or node.is_critical:
+        raise HTTPException(status_code=403, detail="לא ניתן לשנות מצב של עמדה מוגנת.")
+    now = utcnow()
     node.status = "available"
+    node.presence_state = "idle"
+    node.power_state = "on"
+    node.cooldown_until = None
     node.cpu_percent = 7.0
+    if node.policy_group == "compute_only" and node.hardware_class == "capable":
+        node.offer_active = True
+        node.offer_expires_at = now + timedelta(seconds=settings.offer_ttl_sec)
+        node.offered_cpu_cores = node.enforceable_cpu_cores
+        node.offered_ram_gb = min(node.enforceable_ram_gb, 1.5)
+        node.execution_state = "offering"
     node.estimated_watts = energy_engine.calculate_node_watts(
         "available", node.idle_watts, node.load_watts, node.sleep_watts, node.cpu_percent
     )
     node.temperature_c = 36.0
-    node.updated_at = utcnow()
+    node.updated_at = now
     await db.commit()
-    await ws_hub.send_agent_command(node_id, {"command": "RESET_STATE", "status": "available"})
+    await ws_hub.send_agent_command(
+        node_id,
+        {"command": "LAB_SIMULATE_EVENT", "kind": "set_presence", "presence_state": "idle", "idle_seconds": 2400},
+        site_id=node.site_id,
+        prefer_gateway=settings.is_gateway_topology,
+    )
     await ws_hub.broadcast_dashboard("node_updated", serialize_node(node))
     await compute_engine.dispatch_pending_chunks(db)
     return {"ok": True, "node": serialize_node(node)}

@@ -1,49 +1,86 @@
 #!/usr/bin/env bash
-# ComputeGrid AI — ESXi Topology A Launcher (Single Ubuntu 24.04 VM: Docker Compose + Host Ollama)
+# ComputeGrid AI — ESXi Docker Launcher
+# Modes:
+#   single-host   (default — legacy docker-compose.yml rollback topology)
+#   two-site-demo (single-host 2-site demo with PG + Redis + Prometheus + isolated Site A/B networks)
+#   master        (VM 1: 192.168.2.210 Master VM — Caddy + FastAPI + PG + Redis + Prometheus + host Ollama)
+#   site-a        (VM 2: clean cg-site-a VM — Site A Gateway + 5 Site A endpoint containers)
+#   site-b        (VM 3: clean cg-site-b VM — Site B Gateway + 5 Site B endpoint containers)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+MODE="single-host"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode) MODE="$2"; shift 2 ;;
+    *) echo "Unknown arg: $1"; exit 1 ;;
+  esac
+done
+
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:7b}"
 
-echo "=== ComputeGrid AI — ESXi Topology A Startup ==="
+echo "=== ComputeGrid AI — Docker Startup (mode: ${MODE}) ==="
 
-# 1. Verify host Ollama service (bound to localhost / docker bridge only)
-if command -v ollama >/dev/null 2>&1; then
-  if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-    echo "[INFO] Starting Ollama service..."
-    sudo systemctl start ollama || true
-    sleep 2
-  fi
-  if curl -sf http://127.0.0.1:11434/api/tags | grep -q "$OLLAMA_MODEL"; then
-    echo "[OK] Local Ollama model '$OLLAMA_MODEL' is ready."
+ensure_ollama() {
+  if command -v ollama >/dev/null 2>&1; then
+    if ! curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+      echo "[INFO] Starting Ollama service..."
+      sudo systemctl start ollama || true
+      sleep 2
+    fi
+    if curl -sf http://127.0.0.1:11434/api/tags | grep -q "$OLLAMA_MODEL"; then
+      echo "[OK] Local Ollama model '$OLLAMA_MODEL' is ready."
+    else
+      echo "[WARN] Ollama model '$OLLAMA_MODEL' not cached locally; run 'ollama pull $OLLAMA_MODEL' if connected."
+    fi
   else
-    echo "[INFO] Pulling Ollama model '$OLLAMA_MODEL' (first run only)..."
-    ollama pull "$OLLAMA_MODEL"
+    echo "[WARN] Ollama binary not found on host; backend will use [מצב תכנון מקומי גיבוי]."
   fi
-else
-  echo "[WARN] Ollama binary not found on host; backend will automatically use [מצב תכנון מקומי גיבוי]."
-fi
+}
 
-# 2. Verify offline artifacts (dataset, frontend static build, ONNX model cache)
-if [ ! -f "backend/static/index.html" ] || [ ! -f "data/synthetic_docs.json" ]; then
-  echo "[INFO] Preparing offline bundle (dataset + frontend + ONNX cache)..."
-  python3 scripts/prepare_offline_bundle.py
-fi
-
-# 3. Launch Caddy HTTPS Proxy (:443 / :80 -> :443) + Control Plane + 10 isolated worker containers
-echo "[INFO] Launching Docker Compose stack..."
-docker compose up -d --build
-
-VM_IP="${VM_LAN_IP:-$(hostname -I | awk '{print $1}')}"
-HTTPS_HOST="${HTTPS_DOMAIN:-${VM_IP//./-}.sslip.io}"
-ALT_HOST="${HTTPS_ALT_DOMAIN:-${VM_IP}.nip.io}"
-
-echo ""
-echo "=== ComputeGrid AI Topology A is LIVE ==="
-echo "HTTPS Primary : https://${HTTPS_HOST}"
-echo "HTTPS Alt     : https://${ALT_HOST} (or https://${VM_IP})"
-echo "Export Root CA: docker cp cg-proxy:/data/caddy/pki/authorities/local/root.crt ./computegrid-root-ca.crt"
-echo "Logs          : docker compose logs -f proxy backend"
-echo "Stop          : docker compose down"
+case "$MODE" in
+  single-host)
+    ensure_ollama
+    if [ ! -f "backend/static/index.html" ] || [ ! -f "data/synthetic_docs.json" ]; then
+      python3 scripts/prepare_offline_bundle.py
+    fi
+    docker compose up -d --build
+    ;;
+  two-site-demo)
+    ensure_ollama
+    docker compose -f docker-compose.two-site-demo.yml up -d --build
+    ;;
+  master)
+    ensure_ollama
+    if [ ! -f ".env.master" ]; then
+      echo "[ERROR] Missing .env.master. Copy .env.master.example -> .env.master and set real credentials." >&2
+      exit 1
+    fi
+    docker compose --env-file .env.master -f docker-compose.master.yml up -d --build
+    echo "[OK] Master VM live at https://${HTTPS_DOMAIN:-192-168-2-210.sslip.io}"
+    echo "Export Caddy Root CA for Site VMs:"
+    echo "  docker cp cg-proxy:/data/caddy/pki/authorities/local/root.crt ./master-root-ca.crt"
+    ;;
+  site-a)
+    if [ ! -f ".env.site-a" ]; then
+      echo "[ERROR] Missing .env.site-a. Copy .env.site-a.example -> .env.site-a and configure tokens." >&2
+      exit 1
+    fi
+    docker compose --env-file .env.site-a -f docker-compose.site.yml --profile site-a up -d --build
+    echo "[OK] Site A Gateway + 5 endpoints started."
+    ;;
+  site-b)
+    if [ ! -f ".env.site-b" ]; then
+      echo "[ERROR] Missing .env.site-b. Copy .env.site-b.example -> .env.site-b and configure tokens." >&2
+      exit 1
+    fi
+    docker compose --env-file .env.site-b -f docker-compose.site.yml --profile site-b up -d --build
+    echo "[OK] Site B Gateway + 5 endpoints started."
+    ;;
+  *)
+    echo "[ERROR] Unknown mode '$MODE'. Use: single-host | two-site-demo | master | site-a | site-b" >&2
+    exit 1
+    ;;
+esac

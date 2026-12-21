@@ -8,6 +8,16 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      deploy_mode:
+        description: "Deploy mode: auto (uses master_two_site when .env.master exists), master_two_site, or legacy_single_vm (rollback)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - master_two_site
+          - legacy_single_vm
 
 concurrency:
   group: deploy-production
@@ -15,7 +25,7 @@ concurrency:
 
 jobs:
   build-and-push:
-    name: Build & Push GHCR Images
+    name: Build & Push GHCR Images (Backend, Agent, Gateway)
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
@@ -89,20 +99,33 @@ jobs:
           cache-from: type=gha,scope=agent
           cache-to: type=gha,mode=max,scope=agent
 
+      - name: Build and push site gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.gateway
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.ghcr_owner }}/computegrid-gateway:latest
+            ghcr.io/${{ steps.meta.outputs.ghcr_owner }}/computegrid-gateway:${{ steps.meta.outputs.target_sha }}
+          cache-from: type=gha,scope=gateway
+          cache-to: type=gha,mode=max,scope=gateway
+
   deploy:
-    name: Deploy to ESXi VM (192.168.2.210)
+    name: Deploy to ESXi Three-VM Cluster (Master + Site A + Site B)
     needs: build-and-push
     runs-on: [self-hosted, linux]
     permissions:
       contents: read
       packages: read
     steps:
-      - name: Pull new GHCR images and restart containers on VM
+      - name: Pull new GHCR images and update Master + Site VMs safely
         env:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_OWNER: ${{ needs.build-and-push.outputs.ghcr_owner }}
           TARGET_SHA: ${{ needs.build-and-push.outputs.target_sha }}
+          DEPLOY_MODE: ${{ inputs.deploy_mode || 'auto' }}
         run: |
           set -euo pipefail
           printf '%s\n' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
@@ -113,19 +136,66 @@ jobs:
           git checkout main
           git reset --hard "${TARGET_SHA}"
 
-          IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml pull backend ws-01 proxy
-          IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml up -d --remove-orphans
-          IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml up -d --force-recreate --no-deps proxy
+          EFFECTIVE_MODE="legacy_single_vm"
+          if [ "${DEPLOY_MODE}" = "master_two_site" ]; then
+            EFFECTIVE_MODE="master_two_site"
+          elif [ "${DEPLOY_MODE}" = "auto" ] && [ -f ".env.master" ]; then
+            EFFECTIVE_MODE="master_two_site"
+          fi
+
+          # Always preserve existing Caddy certs & SQLite/PG DB volumes (never prune volumes!)
+          if [ "${EFFECTIVE_MODE}" = "master_two_site" ]; then
+            IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml pull backend proxy postgres redis prometheus
+            IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml up -d --remove-orphans
+            IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose --env-file .env.master -f docker-compose.master.yml up -d --force-recreate --no-deps proxy
+            docker exec cg-backend python -m backend.app.migrations.cli upgrade
+          else
+            IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml pull backend ws-01 proxy
+            IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml up -d --remove-orphans
+            IMAGE_TAG="${TARGET_SHA}" GHCR_OWNER="${GHCR_OWNER}" docker compose -f docker-compose.prod.yml up -d --force-recreate --no-deps proxy
+          fi
           docker image prune -f
 
+          HEALTH_OK=0
           for i in $(seq 1 30); do
             if docker exec cg-backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)" >/dev/null 2>&1; then
-              echo "Deployment succeeded (${TARGET_SHA}) and cg-backend health check passed!"
-              exit 0
+              echo "Master deployment succeeded (${TARGET_SHA}, mode=${EFFECTIVE_MODE}) and cg-backend health check passed!"
+              HEALTH_OK=1
+              break
             fi
             sleep 2
           done
 
-          echo "cg-backend health check failed after deploy!" >&2
-          docker logs --tail 50 cg-backend >&2
-          exit 1
+          if [ "${HEALTH_OK}" -ne 1 ]; then
+            echo "cg-backend health check failed after deploy!" >&2
+            docker logs --tail 50 cg-backend >&2
+            exit 1
+          fi
+
+          # Roll out Site A and Site B VMs automatically when two-site mode & deploy key are configured
+          DEPLOY_KEY="/home/computegrid/.ssh/site_deploy_ed25519"
+          TARGETS_FILE="/home/computegrid/ComputeGrid/.site_deploy_targets"
+          if [ "${EFFECTIVE_MODE}" = "master_two_site" ] && [ -f "${DEPLOY_KEY}" ] && [ -f "${TARGETS_FILE}" ]; then
+            while read -r SITE_HOST SITE_PROFILE SITE_ENV SITE_PORT; do
+              [ -z "${SITE_HOST}" ] && continue
+              case "${SITE_HOST}" in \#*) continue ;; esac
+              echo "Deploying ${SITE_PROFILE} to ${SITE_HOST} (${TARGET_SHA})..."
+              printf '%s\n' "${GHCR_TOKEN}" | ssh -i "${DEPLOY_KEY}" -o BatchMode=yes -o StrictHostKeyChecking=accept-new "computegrid@${SITE_HOST}" \
+                "set -euo pipefail; \
+                 docker login ghcr.io -u '${GHCR_USER}' --password-stdin; \
+                 trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT; \
+                 cd /opt/computegrid; \
+                 git fetch origin main && git checkout main && git reset --hard '${TARGET_SHA}'; \
+                 IMAGE_TAG='${TARGET_SHA}' GHCR_OWNER='${GHCR_OWNER}' docker compose --env-file '${SITE_ENV}' -f docker-compose.site.yml --profile '${SITE_PROFILE}' pull; \
+                 IMAGE_TAG='${TARGET_SHA}' GHCR_OWNER='${GHCR_OWNER}' docker compose --env-file '${SITE_ENV}' -f docker-compose.site.yml --profile '${SITE_PROFILE}' up -d --remove-orphans; \
+                 docker image prune -f; \
+                 for j in \$(seq 1 20); do \
+                   if curl -fsS http://127.0.0.1:${SITE_PORT}/readyz >/dev/null 2>&1; then \
+                     echo '${SITE_PROFILE} gateway readyz passed!'; \
+                     exit 0; \
+                   fi; \
+                   sleep 2; \
+                 done; \
+                 echo '${SITE_PROFILE} gateway failed readyz check' >&2; exit 1"
+            done < "${TARGETS_FILE}"
+          fi

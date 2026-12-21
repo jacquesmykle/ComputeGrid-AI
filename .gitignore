@@ -6,8 +6,15 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
-# Local Secrets & Runtime State
+# Local Secrets, Certificates & Runtime State
 .env
+.env.master
+.env.site-a
+.env.site-b
+.site_deploy_targets
+certs/
+backups/
+.cg_local_ipc/
 *.db
 *.db-shm
 *.db-wal
