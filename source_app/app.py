@@ -391,7 +391,9 @@ def create_source_app(
     source_token: str | None = None,
     model_cache_dir: str | None = None,
 ) -> FastAPI:
-    eff_db = db_path or Path(os.getenv("SOURCE_APP_DB_PATH", "/app/source_state/source_app.db"))
+    eff_db = db_path or Path(
+        os.getenv("SOURCE_APP_DB_PATH", str(Path(__file__).resolve().parents[1] / "db" / "source_app.db"))
+    )
     eff_token = source_token if source_token is not None else os.getenv("SOURCE_APP_TOKEN", "")
     eff_cache = model_cache_dir or os.getenv("MODEL_CACHE_DIR", "/app/models_cache")
     store = SourceAppStore(eff_db)
@@ -498,14 +500,11 @@ def create_source_app(
     return app
 
 
-app = create_source_app()
-
-
 def main() -> None:
     import uvicorn
 
     port = int(os.getenv("SOURCE_APP_PORT", "8201"))
-    uvicorn.run("source_app.app:app", host="0.0.0.0", port=port, log_level="info")
+    uvicorn.run(create_source_app(), host="0.0.0.0", port=port, log_level="info")
 
 
 if __name__ == "__main__":

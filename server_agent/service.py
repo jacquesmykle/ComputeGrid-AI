@@ -465,14 +465,11 @@ def create_server_agent_app(cfg: ServerAgentSettings | None = None) -> FastAPI:
     return app
 
 
-app = create_server_agent_app()
-
-
 def main() -> None:
     import uvicorn
 
     uvicorn.run(
-        "server_agent.service:app",
+        create_server_agent_app(),
         host=server_agent_settings.listen_host,
         port=server_agent_settings.listen_port,
         log_level="info",
