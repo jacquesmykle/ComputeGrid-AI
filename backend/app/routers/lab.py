@@ -68,7 +68,7 @@ async def dispatch_confirmed_lab_command(
     resp_data: dict[str, Any] | None = None
     for _ in range(polls):
         await asyncio.sleep(0.2)
-        async with database.async_session_maker() as poll_sess:
+        async with database.async_session_factory() as poll_sess:
             cur = await poll_sess.get(LabCommandRequest, req_id)
             if cur and cur.status in {"applied", "rejected", "timed_out"}:
                 final_status = cur.status
